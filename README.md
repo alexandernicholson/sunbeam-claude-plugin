@@ -1,47 +1,77 @@
 # Sunbeam Claude Code Plugin
 
-Attention-trained line-scoring and context-folding for **Claude Code** via a live [`sunbeam-server`](https://github.com/alexandernicholson) `/v1/fold` endpoint.
+Attention-trained context folding and compaction anchoring for **Claude Code** via a live `sunbeam-server` `/v1/fold` endpoint.
 
-Automatically folds verbose `Read`, `Bash`, and `Grep` tool outputs at tool-return time—before they enter Claude's conversation history—shrinking noisy context by **70–85%** while preserving enclosing AST definitions (`def`/`class`/`import`), exact line continuity, and **100% upstream LLM prompt-cache hits** (earlier turns are never mutated).
+Works out of the box with flagship defaults (**`balanced`** preset): shrinks verbose `Read`, `Bash`, and `Grep` outputs by **75–85%** while preserving enclosing AST definitions (`def`/`class`/`import`) and **100% upstream Anthropic prompt-cache hits**, automatically tightens under context pressure, and anchors verbatim high-signal evidence across `/compact` and auto-compact.
 
-## Features
+## Highlights
 
-- **Zero dependencies:** Pure Python 3 standard library (`urllib`, `json`, `hashlib`) — no `npm install` or `pip install`.
-- **Intent-aware folding:** Captures your latest prompt via `UserPromptSubmit` so `PostToolUse` folds `Read`, `Bash`, and `Grep` results directly for your active task.
-- **Shape-preserving `updatedToolOutput`:** Preserves Claude Code's native `tool_response` schema across `Bash`, `Read`, and `Grep`.
-- **Zoom-in friendly:** Automatically bypasses explicit narrow `Read(offset, limit)` calls (`limit <= SUNBEAM_MIN_LINES`) so Claude can always inspect any omitted hunk cleanly.
-- **Two-tier abstention:** Honors Sunbeam's calibrated `no_hits` and `dep_skeleton` abstention tiers.
-- **Fail-open safety:** If `sunbeam-server` is unreachable, times out, or `SUNBEAM_DISABLED=1`, the hook silently returns unmodified output.
-- **PrefixLM KV-cache reuse:** Forwards `x-session-id` so `sunbeam-server` reuses cached document KV states across queries.
-- **Slash commands:** `/sunbeam:status` (server health + local compression savings) and `/sunbeam:fold <file> <query>`.
+- **Zero dependencies:** Pure Python 3 standard library — no `npm install` or `pip install`.
+- **Adaptive Context-Pressure Folding (`PostToolUse`):**
+  - Folds verbose `Read`, `Bash`, and `Grep` outputs (`≥100` lines, `22%` budget at `high` effort by default).
+  - Monitors session size via `transcript_path` (`<0.1 ms`) and automatically shifts into tighter adaptive mode (`14%` budget, `≥60` lines) once context passes `65k` tokens — delaying lossy auto-compaction without ever mutating earlier turns.
+  - Respects explicit narrow `Read(offset, limit)` zoom-ins so Claude can always inspect any omitted hunk.
+- **Sunbeam Compaction Anchor (`PreCompact` → `SessionStart[compact]`):**
+  - Right before `/compact` or auto-compact, scores your transcript against your active task prompt via Sunbeam `/v1/fold` and re-injects the verbatim top evidence lines (file paths, symbols, line numbers, errors) immediately after compaction.
+- **Human-Focused Configuration (`/sunbeam:config` & `setup` wizard):**
+  - Clean persistent config at `~/.config/sunbeam-claude-plugin/config.json` (mode `0600`) — no `.zshrc` editing required.
+  - One-word presets (`balanced`, `aggressive`, `light`, `compaction-only`), friendly key aliases, instant `/sunbeam:config on|off`, and live `/sunbeam:status` dashboard.
+- **Fail-Open Safety:** If `sunbeam-server` is unreachable or times out, Claude Code seamlessly receives unmodified tool output.
 
 ## Installation
 
-### Option 1 — Install via Claude Code Marketplace (Recommended)
+### Option 1 — Claude Code Marketplace (Recommended)
 ```bash
 claude plugin marketplace add alexandernicholson/sunbeam-claude-plugin
 claude plugin install sunbeam@sunbeam-marketplace
 ```
+Then inside Claude Code, point Sunbeam at your server once (saved persistently):
+```text
+/sunbeam:config set url http://<your-sunbeam-host>:8091
+/sunbeam:status
+```
 
-### Option 2 — Load Directly for a Single Session
+### Option 2 — Single-Session Test (No Install)
 ```bash
 git clone https://github.com/alexandernicholson/sunbeam-claude-plugin.git
 SUNBEAM_URL="http://<your-sunbeam-host>:8091" \
   claude --plugin-dir ./sunbeam-claude-plugin
 ```
 
-## Configuration (Environment Variables)
+### Option 3 — Interactive Terminal Setup Wizard
+```bash
+python3 scripts/sunbeam_cli.py setup
+```
 
-| Variable | Default | Description |
-|---|---|---|
-| `SUNBEAM_URL` | `http://127.0.0.1:8091` | Base URL of `sunbeam-server` (supports `/v1/fold` or base URL) |
-| `SUNBEAM_EFFORT` | `high` | Matryoshka exit depth: `low` (`L12`), `med`, or `high` (`L16`) |
-| `SUNBEAM_BUDGET` | `0.25` | Fraction of lines to retain (`0.05`–`0.95`) |
-| `SUNBEAM_MIN_LINES` | `120` | Minimum output line count before folding triggers |
-| `SUNBEAM_TIMEOUT_MS` | `10000` | HTTP request timeout in milliseconds (fail-open on timeout) |
-| `SUNBEAM_API_KEY` | *(empty)* | Optional Bearer token if your server requires auth |
-| `SUNBEAM_DISABLED` | `0` | Set to `1` to temporarily bypass folding |
-| `SUNBEAM_DEBUG` | `0` | Set to `1` to print hook diagnostics to stderr |
+## Slash Commands
+
+| Command | Description |
+|---|---|
+| `/sunbeam:status` | Aesthetic live status dashboard (server health, active profile, visual compression meter & tokens saved) |
+| `/sunbeam:config` | View & edit persistent settings or switch presets (`balanced`, `aggressive`, `light`, `compaction-only`) |
+| `/sunbeam:fold <file> <query>` | Fold any file on demand with Sunbeam |
+
+### Presets
+
+| Preset | Live Folding | Context Trigger / Adaptive | Compaction Anchor |
+|---|---|---|---|
+| **`balanced`** *(default)* | `22%` budget · `≥100` lines · `high` | Always on · tightens at `65k` tok (`14%` / `≥60` ln) | **On** (`12%`) |
+| **`aggressive`** | `15%` budget · `≥60` lines · `high` | Always on · tightens at `32k` tok (`10%` / `≥40` ln) | **On** (`10%`) |
+| **`light`** | `28%` budget · `≥140` lines · `high` | Waits until `40k` tok · tightens at `85k` tok (`16%`) | **On** (`12%`) |
+| **`compaction-only`** | Off (leaves tool outputs raw) | — | **On** (`14%`) |
+
+### Quick Config Examples
+```text
+/sunbeam:config preset light
+/sunbeam:config set min-context 40k
+/sunbeam:config set budget 20
+/sunbeam:config set effort low
+/sunbeam:config off
+/sunbeam:config reset
+```
+
+### Environment Variable Overrides
+Any setting can still be overridden per session via environment variables (`SUNBEAM_URL`, `SUNBEAM_API_KEY`, `SUNBEAM_EFFORT`, `SUNBEAM_BUDGET`, `SUNBEAM_MIN_LINES`, `SUNBEAM_MIN_CONTEXT_TOKENS`, `SUNBEAM_HIGH_CONTEXT_TOKENS`, `SUNBEAM_HIGH_CONTEXT_BUDGET`, `SUNBEAM_COMPACT_ANCHOR`, `SUNBEAM_TOOLS`, `SUNBEAM_TIMEOUT_MS`, `SUNBEAM_DISABLED`).
 
 ## Running Tests
 

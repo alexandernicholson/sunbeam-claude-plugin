@@ -1,54 +1,351 @@
 #!/usr/bin/env python3
-"""CLI helper for /sunbeam:status and /sunbeam:fold slash commands (pure Python 3 stdlib)."""
+"""
+Sunbeam Claude Code Plugin — Aesthetic, Human-Focused CLI & Dashboard (pure Python 3 stdlib).
+
+Commands:
+  sunbeam_cli.py status                       Show live dashboard (health, config, savings)
+  sunbeam_cli.py config                       Show clean config panel & quick actions
+  sunbeam_cli.py config preset <name>         Switch preset (balanced|aggressive|light|compaction-only)
+  sunbeam_cli.py config set <key> <value>     Update any setting persistently
+  sunbeam_cli.py config on | off              Toggle Sunbeam folding instantly
+  sunbeam_cli.py config reset                 Restore flagship defaults (preserves URL/key)
+  sunbeam_cli.py setup                        Interactive 4-step terminal setup wizard
+  sunbeam_cli.py fold <file> <query>          Fold any file on demand
+"""
 from __future__ import annotations
 
 import json
-import os
 import statistics
 import sys
 import urllib.request
 from pathlib import Path
+from typing import Any
 
+from sunbeam_config import (
+    CONFIG_FILE,
+    PRESETS,
+    apply_preset,
+    load_effective_config,
+    load_saved_config,
+    reset_config,
+    save_config,
+    update_setting,
+)
 from sunbeam_hook import STATS_FILE, call_sunbeam_fold
+
+W = 76
+
+
+def _bar(frac: float, width: int = 16) -> str:
+    f = max(0.0, min(1.0, frac))
+    filled = int(round(f * width))
+    return "█" * filled + "░" * (width - filled)
+
+
+def _fmt_tok(n: int) -> str:
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.2f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}k"
+    return str(n)
+
+
+def _fmt_pct(ratio: float) -> str:
+    return f"{ratio * 100:.0f}%"
+
+
+def _mask_key(k: str) -> str:
+    if not k:
+        return "none"
+    if len(k) <= 8:
+        return "••••"
+    return f"{k[:4]}••••{k[-4:]}"
+
+
+def _box_top(title: str, badge: str = "") -> str:
+    left = f"╭─ ☀ {title} "
+    right = f" {badge} ─╮" if badge else "─╮"
+    fill = max(1, W - len(left) - len(right))
+    return f"{left}{'─' * fill}{right}"
+
+
+def _box_mid(title: str = "") -> str:
+    if not title:
+        return f"├{'─' * (W - 2)}┤"
+    left = f"├─ {title} "
+    fill = max(1, W - len(left) - 1)
+    return f"{left}{'─' * fill}┤"
+
+
+def _box_row(label: str, value: str, label_w: int = 19) -> str:
+    inner = f"  {label:<{label_w}} {value}"
+    if len(inner) > W - 3:
+        inner = inner[: W - 4] + "…"
+    pad = max(0, (W - 2) - len(inner))
+    return f"│{inner}{' ' * pad}│"
+
+
+def _box_line(text: str) -> str:
+    inner = f"  {text}"
+    if len(inner) > W - 3:
+        inner = inner[: W - 4] + "…"
+    pad = max(0, (W - 2) - len(inner))
+    return f"│{inner}{' ' * pad}│"
+
+
+def _box_bot() -> str:
+    return f"╰{'─' * (W - 2)}╯"
+
+
+def _probe_server(base_url: str, timeout: float = 2.5) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str]:
+    base = base_url.rstrip("/")
+    health, metrics, err = None, None, ""
+    try:
+        with urllib.request.urlopen(f"{base}/health", timeout=timeout) as r:
+            health = json.loads(r.read().decode("utf-8"))
+    except Exception as exc:
+        err = f"{type(exc).__name__}: {exc}"
+        return None, None, err
+    try:
+        with urllib.request.urlopen(f"{base}/metrics", timeout=timeout) as r:
+            metrics = json.loads(r.read().decode("utf-8"))
+    except Exception:
+        metrics = None
+    return health, metrics, ""
+
+
+def _load_local_stats() -> list[dict[str, Any]]:
+    if not STATS_FILE.is_file():
+        return []
+    rows = []
+    for ln in STATS_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
+        if ln.strip():
+            try:
+                rows.append(json.loads(ln))
+            except Exception:
+                pass
+    return rows
 
 
 def cmd_status() -> int:
-    base_url = os.environ.get("SUNBEAM_URL", "http://127.0.0.1:8091").strip().rstrip("/")
-    effort = os.environ.get("SUNBEAM_EFFORT", "high")
-    budget = os.environ.get("SUNBEAM_BUDGET", "0.25")
-    min_lines = os.environ.get("SUNBEAM_MIN_LINES", "120")
-    disabled = os.environ.get("SUNBEAM_DISABLED", "0")
-    print(f"Sunbeam URL     : {base_url}")
-    print(f"Config          : effort={effort} budget={budget} min_lines={min_lines} disabled={disabled}")
+    cfg, overrides = load_effective_config()
+    health, metrics, err = _probe_server(str(cfg["url"]))
+    enabled = bool(cfg["enabled"])
+    badge = "● ACTIVE" if (enabled and health) else ("○ PAUSED" if not enabled else "✕ OFFLINE")
 
-    for path in ("/health", "/metrics"):
-        try:
-            with urllib.request.urlopen(f"{base_url}{path}", timeout=3.0) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            print(f"{path:16s}: {json.dumps(data)}")
-        except Exception as exc:
-            print(f"{path:16s}: UNREACHABLE ({type(exc).__name__}: {exc})")
-
-    if STATS_FILE.is_file():
-        rows = []
-        for ln in STATS_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
-            if ln.strip():
-                try:
-                    rows.append(json.loads(ln))
-                except Exception:
-                    pass
-        if rows:
-            comps = [float(r.get("compression_pct", 0.0)) for r in rows]
-            lats = [float(r.get("latency_ms", 0.0)) for r in rows]
-            tot_in = sum(int(r.get("n_lines", 0)) for r in rows)
-            tot_kept = sum(int(r.get("n_kept", 0)) for r in rows)
-            print(
-                f"Local stats     : folded={len(rows)} outputs | lines={tot_kept}/{tot_in} kept "
-                f"(avg -{statistics.mean(comps):.1f}%) | median_lat={statistics.median(lats):.1f}ms"
-            )
+    lines = [_box_top("Sunbeam Status", badge)]
+    if health:
+        depths = ",".join(f"L{d}" for d in health.get("exit_depths", []))
+        lines.append(_box_row("Server", f"● Online · {cfg['url']}"))
+        lines.append(_box_row("Model", f"{health.get('model')} ({health.get('backend')}, {depths})"))
     else:
-        print("Local stats     : no folded tool outputs recorded yet")
+        lines.append(_box_row("Server", f"✕ Unreachable · {cfg['url']}"))
+        lines.append(_box_row("Error", err[:38]))
+
+    if metrics:
+        req_n = int(metrics.get("total_requests", 0))
+        q_n = int(metrics.get("total_queries", 0))
+        tok_in = int(metrics.get("total_tokens_in", 0))
+        tok_c = int(metrics.get("total_cached_tokens", 0))
+        c_pct = (100.0 * tok_c / tok_in) if tok_in > 0 else 0.0
+        avg_ms = float(metrics.get("avg_latency_ms", 0.0))
+        lines.append(_box_row("Server Traffic", f"{req_n} req · {q_n} q · {_fmt_tok(tok_in)} tok ({c_pct:.0f}% cached)"))
+        lines.append(_box_row("Server Latency", f"{avg_ms:.0f} ms avg · {metrics.get('total_errors', 0)} errors"))
+
+    lines.append(_box_mid("Active Profile"))
+    mode_tag = f"{cfg['preset']}" + (" (env overrides active)" if overrides else "")
+    lines.append(_box_row("Preset", mode_tag))
+    tools_s = ", ".join(cfg["tools"]) if cfg["tools"] else "none (compaction only)"
+    lines.append(_box_row("Live Folding", f"budget {_fmt_pct(cfg['budget'])} · ≥{cfg['min_lines']} lines · {tools_s}"))
+    if cfg["high_context_tokens"]:
+        lines.append(
+            _box_row(
+                "Adaptive Pressure",
+                f"≥{_fmt_tok(cfg['high_context_tokens'])} tok → {_fmt_pct(cfg['high_context_budget'])} (≥{cfg['high_context_min_lines']} ln)",
+            )
+        )
+    else:
+        lines.append(_box_row("Adaptive Pressure", "off"))
+    anchor_s = (
+        f"● On · budget {_fmt_pct(cfg['compact_budget'])} (≤{_fmt_tok(cfg['compact_max_chars'])} chars)"
+        if cfg["compact_anchor"]
+        else "○ Off"
+    )
+    lines.append(_box_row("Compact Anchor", anchor_s))
+
+    rows = _load_local_stats()
+    lines.append(_box_mid("Your Session Savings"))
+    tool_rows = [r for r in rows if r.get("event", "post_tool") == "post_tool"]
+    compact_rows = [r for r in rows if r.get("event") == "pre_compact"]
+    if tool_rows:
+        comps = [float(r.get("compression_pct", 0.0)) for r in tool_rows]
+        lats = [float(r.get("latency_ms", 0.0)) for r in tool_rows]
+        tot_in = sum(int(r.get("n_lines", 0)) for r in tool_rows)
+        tot_kept = sum(int(r.get("n_kept", 0)) for r in tool_rows)
+        tok_saved = sum(int(r.get("est_tokens_saved", 0)) for r in tool_rows)
+        avg_comp = statistics.mean(comps)
+        med_lat = statistics.median(lats)
+        lines.append(_box_row("Compression", f"{_bar(avg_comp / 100.0)} {avg_comp:.1f}% avg"))
+        lines.append(_box_row("Folded Outputs", f"{len(tool_rows)} outputs · {tot_kept}/{tot_in} lines kept"))
+        lines.append(_box_row("Est. Saved", f"~{_fmt_tok(tok_saved)} tokens · {med_lat:.0f} ms median"))
+    else:
+        lines.append(_box_line("No folded tool outputs yet — read a large file to see live stats."))
+    if compact_rows:
+        lines.append(_box_row("Compact Anchors", f"{len(compact_rows)} saved across compactions"))
+
+    lines.append(_box_bot())
+    print("\n".join(lines))
     return 0
+
+
+def cmd_config_show() -> int:
+    cfg, overrides = load_effective_config()
+    health, _, _ = _probe_server(str(cfg["url"]), timeout=1.5)
+    srv_badge = "● online" if health else "○ offline"
+
+    def _tag(k: str, val_s: str) -> str:
+        return f"{val_s}  [{overrides[k]}]" if k in overrides else val_s
+
+    lines = [
+        _box_top("Sunbeam Configuration", f"preset: {cfg['preset']}"),
+        _box_row("Enabled", _tag("enabled", "● On" if cfg["enabled"] else "○ Off")),
+        _box_row("Server URL", _tag("url", f"{cfg['url']} ({srv_badge})")),
+        _box_row("API Key", _tag("api_key", _mask_key(str(cfg["api_key"])))),
+        _box_row("Effort", _tag("effort", f"{cfg['effort']}  (low | med | high)")),
+        _box_mid("Live Tool Folding (PostToolUse)"),
+        _box_row("Tools", _tag("tools", ", ".join(cfg["tools"]) or "none")),
+        _box_row("Budget", _tag("budget", f"{_fmt_pct(cfg['budget'])} kept  ({_bar(1.0 - cfg['budget'], 10)} saved)")),
+        _box_row("Min Lines", _tag("min_lines", f"{cfg['min_lines']} lines")),
+        _box_row("Min Context", _tag("min_context_tokens", f"{_fmt_tok(cfg['min_context_tokens'])} tok (0 = always)")),
+        _box_row(
+            "High Context",
+            _tag(
+                "high_context_tokens",
+                f"{_fmt_tok(cfg['high_context_tokens'])} tok → {_fmt_pct(cfg['high_context_budget'])} / ≥{cfg['high_context_min_lines']} ln",
+            ),
+        ),
+        _box_mid("Compaction Anchor (PreCompact → SessionStart)"),
+        _box_row("Compact Anchor", _tag("compact_anchor", "● On" if cfg["compact_anchor"] else "○ Off")),
+        _box_row("Compact Budget", _tag("compact_budget", f"{_fmt_pct(cfg['compact_budget'])} · max {_fmt_tok(cfg['compact_max_chars'])} chars")),
+        _box_row("Timeout", _tag("timeout_ms", f"{cfg['timeout_ms']} ms (fail-open)")),
+        _box_mid("Presets"),
+    ]
+    for pname, pvals in PRESETS.items():
+        mark = "▸" if cfg["preset"] == pname else " "
+        lines.append(_box_line(f"{mark} {pname:<16} {pvals['description']}"))
+
+    lines.append(_box_mid("Quick Actions"))
+    lines.append(_box_line("/sunbeam:config preset <balanced|aggressive|light|compaction-only>"))
+    lines.append(_box_line("/sunbeam:config set <url|effort|budget|min-lines|min-context> <val>"))
+    lines.append(_box_line("/sunbeam:config on | off | reset"))
+    lines.append(_box_bot())
+    print("\n".join(lines))
+    return 0
+
+
+def cmd_config(args: list[str]) -> int:
+    if not args or args[0] in ("show", "get", "view"):
+        return cmd_config_show()
+    sub = args[0].lower()
+    if sub in ("on", "enable"):
+        update_setting("enabled", "true")
+        print("☀ Sunbeam enabled.")
+        return cmd_config_show()
+    if sub in ("off", "disable"):
+        update_setting("enabled", "false")
+        print("○ Sunbeam paused (fail-open passthrough). Re-enable with `/sunbeam:config on`.")
+        return 0
+    if sub == "reset":
+        reset_config(keep_url=True)
+        print("☀ Restored flagship `balanced` defaults (preserved Server URL & API key).")
+        return cmd_config_show()
+    if sub == "preset":
+        if len(args) < 2:
+            sys.stderr.write(f"Choose a preset: {', '.join(PRESETS)}\n")
+            return 2
+        try:
+            apply_preset(args[1])
+            print(f"☀ Switched preset to `{args[1].lower()}`.")
+            return cmd_config_show()
+        except ValueError as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            return 2
+    if sub == "set":
+        if len(args) < 3:
+            sys.stderr.write("Usage: /sunbeam:config set <key> <value>\n")
+            return 2
+        try:
+            k, val, _ = update_setting(args[1], " ".join(args[2:]))
+            shown = _mask_key(str(val)) if k == "api_key" else val
+            print(f"☀ Saved `{k}` = `{shown}` ({CONFIG_FILE})")
+            return cmd_config_show()
+        except ValueError as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            return 2
+    # Friendly shorthand: `/sunbeam:config <preset_name>` or `/sunbeam:config <key> <value>`
+    if sub in PRESETS:
+        apply_preset(sub)
+        print(f"☀ Switched preset to `{sub}`.")
+        return cmd_config_show()
+    if len(args) >= 2:
+        try:
+            k, val, _ = update_setting(args[0], " ".join(args[1:]))
+            shown = _mask_key(str(val)) if k == "api_key" else val
+            print(f"☀ Saved `{k}` = `{shown}` ({CONFIG_FILE})")
+            return cmd_config_show()
+        except ValueError as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            return 2
+    sys.stderr.write("Usage: sunbeam_cli.py config [show | preset <name> | set <key> <value> | on | off | reset]\n")
+    return 2
+
+
+def cmd_setup() -> int:
+    """Interactive 4-step aesthetic terminal setup wizard."""
+    cfg = load_saved_config()
+    print(_box_top("Sunbeam Interactive Setup", "v0.2.0"))
+    print(_box_line("Configure Sunbeam once — settings persist across sessions."))
+    print(_box_bot())
+    print()
+
+    url = input(f"1/4 Sunbeam server URL [{cfg['url']}]: ").strip() or str(cfg["url"])
+    health, _, err = _probe_server(url, timeout=3.0)
+    if health:
+        print(f"    ● Connected: {health.get('model')} ({health.get('backend')})")
+    else:
+        print(f"    ○ Note: server not reachable right now ({err}) — saving anyway (fail-open).")
+
+    print("\n2/4 Choose a preset:")
+    for i, (name, pvals) in enumerate(PRESETS.items(), 1):
+        star = " (recommended)" if name == "balanced" else ""
+        print(f"    {i}. {name:<16}{star} — {pvals['description']}")
+    choice = input(f"    Preset [{cfg['preset']}]: ").strip().lower()
+    names = list(PRESETS.keys())
+    if choice.isdigit() and 1 <= int(choice) <= len(names):
+        preset = names[int(choice) - 1]
+    elif choice in PRESETS:
+        preset = choice
+    else:
+        preset = cfg["preset"] if cfg["preset"] in PRESETS else "balanced"
+
+    effort = input(f"\n3/4 Model depth effort (low | med | high) [{cfg['effort']}]: ").strip().lower() or str(cfg["effort"])
+    if effort not in ("low", "med", "high"):
+        effort = "high"
+
+    api_key = input(f"\n4/4 Optional Bearer API key [{_mask_key(str(cfg['api_key']))}, Enter to keep]: ").strip()
+
+    for k, v in PRESETS[preset].items():
+        if k != "description":
+            cfg[k] = list(v) if isinstance(v, list) else v
+    cfg["preset"] = preset
+    cfg["url"] = url.rstrip("/")
+    cfg["effort"] = effort
+    cfg["enabled"] = True
+    if api_key:
+        cfg["api_key"] = api_key
+    save_config(cfg)
+    print(f"\n☀ Saved to {CONFIG_FILE}\n")
+    return cmd_config_show()
 
 
 def cmd_fold(file_path: str, query: str) -> int:
@@ -57,25 +354,20 @@ def cmd_fold(file_path: str, query: str) -> int:
         sys.stderr.write(f"File not found: {file_path}\n")
         return 1
     doc = p.read_text(encoding="utf-8", errors="ignore")
-    base_url = os.environ.get("SUNBEAM_URL", "http://127.0.0.1:8091").strip()
-    effort = os.environ.get("SUNBEAM_EFFORT", "high").strip().lower()
-    budget = float(os.environ.get("SUNBEAM_BUDGET", "0.25"))
-    timeout_s = float(os.environ.get("SUNBEAM_TIMEOUT_MS", "10000")) / 1000.0
-    api_key = os.environ.get("SUNBEAM_API_KEY", "").strip()
-
+    cfg, _ = load_effective_config()
     res = call_sunbeam_fold(
-        base_url=base_url,
+        base_url=str(cfg["url"]),
         document=doc,
         query=query,
-        effort=effort,
-        budget=budget,
+        effort=str(cfg["effort"]),
+        budget=float(cfg["budget"]),
         session_id="cli-fold",
-        timeout_s=timeout_s,
-        api_key=api_key,
+        timeout_s=max(1.0, float(cfg["timeout_ms"]) / 1000.0),
+        api_key=str(cfg.get("api_key") or ""),
     )
     print(
-        f"[Sunbeam folded {file_path}: kept {res.get('n_kept')}/{res.get('n_lines')} lines, "
-        f"tier={res.get('abstention_tier')}, {res.get('latency_ms', 0):.1f}ms]"
+        f"[Sunbeam · {file_path} · {res.get('n_kept')}/{res.get('n_lines')} lines · "
+        f"{res.get('abstention_tier')} · {res.get('latency_ms', 0):.0f}ms]"
     )
     print(res.get("folded_document", ""))
     return 0
@@ -84,9 +376,13 @@ def cmd_fold(file_path: str, query: str) -> int:
 def main() -> int:
     if len(sys.argv) < 2 or sys.argv[1] == "status":
         return cmd_status()
+    if sys.argv[1] == "config":
+        return cmd_config(sys.argv[2:])
+    if sys.argv[1] == "setup":
+        return cmd_setup()
     if sys.argv[1] == "fold" and len(sys.argv) >= 4:
         return cmd_fold(sys.argv[2], " ".join(sys.argv[3:]))
-    sys.stderr.write("Usage: sunbeam_cli.py status | fold <file_path> <query>\n")
+    sys.stderr.write("Usage: sunbeam_cli.py status | config [...] | setup | fold <file_path> <query>\n")
     return 2
 
 

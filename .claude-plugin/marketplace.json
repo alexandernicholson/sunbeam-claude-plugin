@@ -5,19 +5,20 @@
     "url": "https://github.com/alexandernicholson"
   },
   "metadata": {
-    "description": "Sunbeam context-folding plugin for Claude Code"
+    "description": "Sunbeam context-folding and compaction-anchoring plugin for Claude Code"
   },
   "plugins": [
     {
       "name": "sunbeam",
       "source": "./",
-      "description": "Attention-trained line-scoring and context-folding for verbose Read, Bash, and Grep outputs via Sunbeam /v1/fold.",
-      "version": "0.1.0",
+      "description": "Attention-trained adaptive context folding and PreCompact evidence anchoring for Claude Code via Sunbeam /v1/fold.",
+      "version": "0.2.0",
       "license": "Apache-2.0",
       "keywords": [
         "sunbeam",
         "context-folding",
         "context-compression",
+        "compaction",
         "hooks"
       ]
     }

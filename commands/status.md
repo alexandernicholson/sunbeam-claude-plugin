@@ -1,9 +1,9 @@
 ---
-description: Check Sunbeam server health, configuration, and local context-folding savings
+description: Show Sunbeam live status dashboard (server health, active profile, and session token savings)
 allowed-tools: Bash
 ---
 
-Run the Sunbeam status diagnostic helper and summarize server health, active model/depth, and local folding compression savings concisely:
+Run the Sunbeam status dashboard and display the formatted panel verbatim inside a code block so alignment is preserved:
 
 ```bash
 python3 "${CLAUDE_PLUGIN_ROOT}/scripts/sunbeam_cli.py" status

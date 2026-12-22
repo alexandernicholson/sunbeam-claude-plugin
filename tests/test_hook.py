@@ -1,152 +1,292 @@
 #!/usr/bin/env python3
-"""Unit and mock-HTTP integration tests for sunbeam_hook.py (zero external dependencies)."""
+"""Unit & integration tests for sunbeam-claude-plugin v0.2.0 (pure Python stdlib)."""
 from __future__ import annotations
 
+import http.server
 import json
 import os
+import stat
+import subprocess
 import sys
+import tempfile
 import threading
 import unittest
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
-import sunbeam_hook as sh
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import sunbeam_cli  # noqa: E402
+import sunbeam_config  # noqa: E402
+import sunbeam_hook  # noqa: E402
 
 
-class _MockSunbeamHandler(BaseHTTPRequestHandler):
-    mode = "hit"
-    last_req: dict = {}
-    last_headers: dict = {}
+class _MockSunbeamHandler(http.server.BaseHTTPRequestHandler):
+    last_payload: dict | None = None
+    last_headers: dict | None = None
+    mode: str = "hit"
 
-    def log_message(self, format, *args):
-        return
+    def do_GET(self):
+        if self.path == "/health":
+            self._send_json({
+                "status": "ok",
+                "ready": True,
+                "backend": "native-cuda",
+                "model": "sunbeam-muse-glimmer",
+                "exit_depths": [12, 16],
+            })
+            return
+        if self.path == "/metrics":
+            self._send_json({
+                "total_requests": 12,
+                "total_queries": 18,
+                "total_tokens_in": 48000,
+                "total_cached_tokens": 24000,
+                "total_errors": 0,
+                "avg_latency_ms": 210.5,
+            })
+            return
+        self.send_response(404)
+        self.end_headers()
 
     def do_POST(self):
         n = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(n).decode("utf-8"))
-        _MockSunbeamHandler.last_req = body
+        _MockSunbeamHandler.last_payload = body
         _MockSunbeamHandler.last_headers = {k.lower(): v for k, v in self.headers.items()}
-        lines = body["document"].splitlines()
+        doc_lines = body["document"].splitlines()
         if _MockSunbeamHandler.mode == "no_hits":
             resp = {
-                "n_lines": len(lines),
+                "n_lines": len(doc_lines),
                 "n_kept": 0,
                 "abstention_tier": "no_hits",
-                "latency_ms": 18.4,
-                "tokens_in": 1200,
+                "latency_ms": 18.2,
+                "tokens_in": 900,
                 "cached_tokens": 0,
-                "folded_document": f"... [{len(lines)} lines omitted] ...",
+                "folded_document": "[Sunbeam: 0 relevant lines]",
             }
         else:
-            kept = lines[:5]
+            kept = [doc_lines[0], doc_lines[min(5, len(doc_lines) - 1)], doc_lines[-1]]
             resp = {
-                "n_lines": len(lines),
+                "n_lines": len(doc_lines),
                 "n_kept": len(kept),
                 "abstention_tier": "hit",
-                "latency_ms": 22.7,
+                "latency_ms": 24.5,
                 "tokens_in": 1200,
-                "cached_tokens": 900,
-                "folded_document": "\n".join(kept) + f"\n... [{len(lines) - 5} trailing lines omitted] ...",
+                "cached_tokens": 800,
+                "folded_document": "\n".join(f"{i+1:4d} | {ln}" for i, ln in enumerate(kept)),
             }
-        raw = json.dumps(resp).encode("utf-8")
+        self._send_json(resp)
+
+    def _send_json(self, obj: dict):
+        raw = json.dumps(obj).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
 
+    def log_message(self, format, *args):
+        return
 
-class TestSunbeamHook(unittest.TestCase):
+
+class TestSunbeamPluginV2(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.srv = HTTPServer(("127.0.0.1", 0), _MockSunbeamHandler)
-        cls.port = cls.srv.server_address[1]
-        cls.thread = threading.Thread(target=cls.srv.serve_forever, daemon=True)
+        cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockSunbeamHandler)
+        cls.port = cls.server.server_address[1]
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
 
     @classmethod
     def tearDownClass(cls):
-        cls.srv.shutdown()
-        cls.srv.server_close()
+        cls.server.shutdown()
+        cls.server.server_close()
 
     def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cfg_path = Path(self.tmp.name) / "config.json"
+        self.old_env = dict(os.environ)
+        for k in list(os.environ):
+            if k.startswith("SUNBEAM_"):
+                del os.environ[k]
+        os.environ["SUNBEAM_CONFIG_PATH"] = str(self.cfg_path)
         os.environ["SUNBEAM_URL"] = f"http://127.0.0.1:{self.port}"
-        os.environ["SUNBEAM_MIN_LINES"] = "50"
-        os.environ["SUNBEAM_DISABLED"] = "0"
         _MockSunbeamHandler.mode = "hit"
+        _MockSunbeamHandler.last_payload = None
+        _MockSunbeamHandler.last_headers = None
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self.old_env)
+        self.tmp.cleanup()
+
+    def test_config_presets_aliases_permissions_and_env_override(self):
+        cfg = sunbeam_config.apply_preset("aggressive")
+        self.assertEqual(cfg["preset"], "aggressive")
+        self.assertEqual(cfg["budget"], 0.15)
+        self.assertEqual(cfg["high_context_tokens"], 32000)
+        mode = stat.S_IMODE(os.stat(self.cfg_path).st_mode)
+        self.assertEqual(mode, 0o600)
+
+        # Human-friendly aliases: percentage 20 -> 0.20, 45k -> 45000
+        k, v, _ = sunbeam_config.update_setting("budget", "20")
+        self.assertEqual((k, v), ("budget", 0.2))
+        k2, v2, _ = sunbeam_config.update_setting("min-context", "45k")
+        self.assertEqual((k2, v2), ("min_context_tokens", 45000))
+
+        # Env override wins without mutating saved file
+        os.environ["SUNBEAM_EFFORT"] = "low"
+        eff_cfg, overrides = sunbeam_config.load_effective_config()
+        self.assertEqual(eff_cfg["effort"], "low")
+        self.assertEqual(overrides["effort"], "SUNBEAM_EFFORT")
+        self.assertEqual(sunbeam_config.load_saved_config()["effort"], "high")
 
     def test_prompt_roundtrip_and_bash_fold(self):
-        sh.handle_prompt({"session_id": "ses-test-1", "prompt": "Fix the auth token expiration bug"})
-        long_out = "\n".join(f"line {i}: log entry payload value={i}" for i in range(200))
-        out = sh.handle_post_tool({
-            "session_id": "ses-test-1",
+        sid = "test-bash-v2"
+        sunbeam_hook.handle_prompt({"session_id": sid, "prompt": "Why did pytest fail?"})
+        big_out = "\n".join(f"test_case_{i} PASSED" for i in range(160))
+        out = sunbeam_hook.handle_post_tool({
+            "session_id": sid,
             "tool_name": "Bash",
-            "tool_input": {"command": "pytest tests/test_auth.py"},
-            "tool_response": {"stdout": long_out, "stderr": "", "interrupted": False, "isImage": False},
+            "tool_input": {"command": "pytest -q"},
+            "tool_response": {"stdout": big_out, "stderr": "", "interrupted": False},
         })
         self.assertIsNotNone(out)
         upd = out["hookSpecificOutput"]["updatedToolOutput"]
+        self.assertIn("Sunbeam · Bash", upd["stdout"])
         self.assertEqual(upd["interrupted"], False)
-        self.assertEqual(upd["isImage"], False)
-        self.assertIn("[Sunbeam folded Bash:", upd["stdout"])
-        self.assertIn("Fix the auth token expiration bug", _MockSunbeamHandler.last_req["query"])
-        self.assertEqual(_MockSunbeamHandler.last_headers.get("x-session-id"), "ses-test-1")
+        self.assertIn("Why did pytest fail?", _MockSunbeamHandler.last_payload["query"])
+        self.assertEqual(_MockSunbeamHandler.last_headers.get("x-session-id"), sid)
+        sunbeam_hook.handle_session_end({"session_id": sid})
 
-    def test_read_file_shape_and_narrow_limit_bypass(self):
-        long_code = "\n".join(f"def fn_{i}(): return {i}" for i in range(180))
-        # Explicit narrow limit should bypass folding so Claude can zoom in!
-        bypass = sh.handle_post_tool({
-            "session_id": "ses-test-1",
+    def test_context_threshold_and_adaptive_pressure(self):
+        sid = "test-adaptive"
+        transcript = Path(self.tmp.name) / "transcript.jsonl"
+        # Configure min_context=20k, high_context=50k
+        sunbeam_config.update_setting("min-context", "20k")
+        sunbeam_config.update_setting("high-context", "50k")
+        sunbeam_config.update_setting("high-budget", "0.12")
+        sunbeam_config.update_setting("high-min-lines", "50")
+
+        # 1. Small transcript (~10k bytes -> ~2.2k tok < 20k) -> skipped!
+        transcript.write_text("x" * 10_000, encoding="utf-8")
+        doc_80 = "\n".join(f"line_{i} = {i}" for i in range(120))
+        res_small = sunbeam_hook.handle_post_tool({
+            "session_id": sid,
+            "transcript_path": str(transcript),
             "tool_name": "Read",
-            "tool_input": {"file_path": "src/app.py", "offset": 40, "limit": 40},
-            "tool_response": {"type": "text", "file": {"filePath": "src/app.py", "content": long_code}},
+            "tool_input": {"file_path": "/repo/a.py"},
+            "tool_response": {"type": "text", "file": {"filePath": "/repo/a.py", "content": doc_80}},
         })
-        self.assertIsNone(bypass)
+        self.assertIsNone(res_small)
 
-        # Unbounded large Read folds cleanly and preserves nested file object shape
-        folded = sh.handle_post_tool({
-            "session_id": "ses-test-1",
+        # 2. Large transcript (~270k bytes -> ~60k tok >= 50k) -> adaptive pressure engages!
+        # Even a 65-line doc (>= high_min_lines=50, < normal min_lines=100) gets folded at budget=0.12!
+        transcript.write_text("x" * 270_000, encoding="utf-8")
+        doc_65 = "\n".join(f"def fn_{i}(): return {i}  # padding text for size" for i in range(65))
+        res_high = sunbeam_hook.handle_post_tool({
+            "session_id": sid,
+            "transcript_path": str(transcript),
             "tool_name": "Read",
-            "tool_input": {"file_path": "src/app.py"},
-            "tool_response": {"type": "text", "file": {"filePath": "src/app.py", "content": long_code}},
+            "tool_input": {"file_path": "/repo/b.py"},
+            "tool_response": {"type": "text", "file": {"filePath": "/repo/b.py", "content": doc_65}},
         })
-        self.assertIsNotNone(folded)
-        upd = folded["hookSpecificOutput"]["updatedToolOutput"]
-        self.assertEqual(upd["type"], "text")
-        self.assertEqual(upd["file"]["filePath"], "src/app.py")
-        self.assertIn("use Read with explicit offset/limit", upd["file"]["content"])
+        self.assertIsNotNone(res_high)
+        self.assertAlmostEqual(_MockSunbeamHandler.last_payload["budget"], 0.12, places=3)
+        self.assertIn("adaptive", res_high["hookSpecificOutput"]["updatedToolOutput"]["file"]["content"])
 
-    def test_no_hits_abstention(self):
+    def test_pre_compact_and_post_compact_anchor_roundtrip(self):
+        sid = "test-compact-anchor"
+        sunbeam_hook.handle_prompt({"session_id": sid, "prompt": "Fix JWT expiry bug in auth.py"})
+        transcript = Path(self.tmp.name) / "session.jsonl"
+        entries = [
+            {"message": {"role": "user", "content": "Fix JWT expiry bug in auth.py"}},
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "Checking auth.py for verify_jwt_expiry."},
+                        {"type": "tool_use", "name": "Read", "input": {"file_path": "auth.py"}},
+                    ],
+                }
+            },
+            {
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "content": "\n".join(f"def helper_{i}(): return {i}" for i in range(80))
+                            + "\ndef verify_jwt_expiry(exp, now): raise TokenExpiredError()",
+                        }
+                    ],
+                }
+            },
+        ]
+        transcript.write_text("\n".join(json.dumps(e) for e in entries), encoding="utf-8")
+
+        sunbeam_hook.handle_pre_compact({
+            "session_id": sid,
+            "transcript_path": str(transcript),
+            "custom_instructions": "Keep exact error line",
+        })
+        anchor = sunbeam_hook.handle_post_compact({"session_id": sid})
+        self.assertIsNotNone(anchor)
+        self.assertIn("Sunbeam Compaction Anchor", anchor)
+        # Consumed once so subsequent non-compact starts don't re-inject stale anchors
+        self.assertIsNone(sunbeam_hook.handle_post_compact({"session_id": sid}))
+
+    def test_read_narrow_limit_bypass_and_no_hits_and_fail_open(self):
+        sid = "test-guards"
+        doc = "\n".join(f"def fn_{i}(): return {i}" for i in range(150))
+        # Narrow Read(limit=60) bypasses folding so Claude can zoom in
+        skipped = sunbeam_hook.handle_post_tool({
+            "session_id": sid,
+            "tool_name": "Read",
+            "tool_input": {"file_path": "/repo/app.py", "offset": 40, "limit": 60},
+            "tool_response": {"type": "text", "file": {"filePath": "/repo/app.py", "content": doc}},
+        })
+        self.assertIsNone(skipped)
+
+        # no_hits abstention
         _MockSunbeamHandler.mode = "no_hits"
-        long_out = "\n".join(f"noise line {i}" for i in range(120))
-        out = sh.handle_post_tool({
-            "session_id": "ses-test-2",
+        nh = sunbeam_hook.handle_post_tool({
+            "session_id": sid,
             "tool_name": "Grep",
-            "tool_input": {"pattern": "missing_symbol"},
-            "tool_response": {"content": long_out},
+            "tool_input": {"pattern": "missing"},
+            "tool_response": {"content": doc},
         })
-        self.assertIsNotNone(out)
-        self.assertIn("0 relevant lines detected", out["hookSpecificOutput"]["updatedToolOutput"]["content"])
+        self.assertIsNotNone(nh)
+        self.assertIn("0/150 relevant lines", nh["hookSpecificOutput"]["updatedToolOutput"]["content"])
 
-    def test_short_output_and_fail_open_on_unreachable(self):
-        short_out = "\n".join(f"line {i}" for i in range(10))
-        self.assertIsNone(sh.handle_post_tool({
-            "session_id": "ses-test-3",
-            "tool_name": "Bash",
-            "tool_input": {"command": "ls"},
-            "tool_response": {"stdout": short_out, "stderr": ""},
-        }))
-
+        # Fail-open on unreachable endpoint
         os.environ["SUNBEAM_URL"] = "http://127.0.0.1:1"
-        os.environ["SUNBEAM_TIMEOUT_MS"] = "500"
-        long_out = "\n".join(f"line {i}" for i in range(120))
-        self.assertIsNone(sh.handle_post_tool({
-            "session_id": "ses-test-3",
-            "tool_name": "Bash",
-            "tool_input": {"command": "pytest"},
-            "tool_response": {"stdout": long_out, "stderr": ""},
-        }))
+        os.environ["SUNBEAM_TIMEOUT_MS"] = "1000"
+        self.assertIsNone(
+            sunbeam_hook.handle_post_tool({
+                "session_id": sid,
+                "tool_name": "Bash",
+                "tool_input": {"command": "cat big.log"},
+                "tool_response": {"stdout": doc},
+            })
+        )
+
+    def test_aesthetic_cli_status_and_config(self):
+        env = dict(os.environ)
+        p_cfg = subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "sunbeam_cli.py"), "config"],
+            env=env, text=True, capture_output=True, check=True,
+        )
+        self.assertIn("Sunbeam Configuration", p_cfg.stdout)
+        self.assertIn("balanced", p_cfg.stdout)
+
+        p_st = subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "sunbeam_cli.py"), "status"],
+            env=env, text=True, capture_output=True, check=True,
+        )
+        self.assertIn("Sunbeam Status", p_st.stdout)
+        self.assertIn("● ACTIVE", p_st.stdout)
 
 
 if __name__ == "__main__":
