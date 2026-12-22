@@ -19,7 +19,7 @@ CONFIG_FILE = CONFIG_DIR / "config.json"
 
 PRESETS: dict[str, dict[str, Any]] = {
     "balanced": {
-        "description": "High accuracy, adaptive at 65k tok, compact anchor ON",
+        "description": "High accuracy, adaptive at 65k tok, anchor ON",
         "effort": "high",
         "budget": 0.22,
         "min_lines": 100,
