@@ -28,18 +28,18 @@ from typing import Any
 from sunbeam_config import (
     CONFIG_FILE,
     PRESETS,
-    USER_AGENT,
     VERSION,
     apply_preset,
     coerce_value,
     load_effective_config,
     load_saved_config,
     normalize_base_url,
+    request_headers,
     reset_config,
     save_config,
     update_setting,
 )
-from sunbeam_hook import STATS_FILE, _HTTP_OPENER, call_sunbeam_fold
+from sunbeam_hook import STATS_FILE, _HTTP_OPENER, call_sunbeam_fold, request_error
 
 W = 76
 MAX_PROBE_BYTES = 256 * 1024
@@ -89,13 +89,7 @@ def _fmt_pct(ratio: float) -> str:
 
 
 def _mask_key(k: str) -> str:
-    if not k:
-        return "none"
-    if len(k) <= 8:
-        return "••••"
-    if len(k) < 16:
-        return f"••••{k[-4:]}"
-    return f"{k[:4]}••••{k[-4:]}"
+    return "set (hidden)" if k else "none"
 
 
 def _box_top(title: str, badge: str = "") -> str:
@@ -134,33 +128,22 @@ def _probe_server(
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str]:
     try:
         base = normalize_base_url(base_url)
-    except ValueError:
-        return None, None, "Invalid Sunbeam URL. Use HTTPS for remote Pantheon."
+        headers = request_headers(base, api_key)
+    except ValueError as exc:
+        return None, None, str(exc)
 
-    headers = {"User-Agent": USER_AGENT}
-    if base.endswith("/ai/sunbeam"):
-        # Pantheon deliberately doesn't expose /health or /metrics. This
-        # authenticated GET reaches the engine without sending text or billing.
-        if not api_key:
-            return None, None, "Set SUNBEAM_API_KEY to your Pantheon key."
-        headers["Authorization"] = f"Bearer {api_key}"
-        req = urllib.request.Request(f"{base}/v1/fold", headers=headers)
+    if api_key:
+        # A no-body authenticated GET verifies access without submitting inference.
+        req = urllib.request.Request(f"{base}/v1/fold", headers=headers, method="GET")
         try:
             with _HTTP_OPENER.open(req, timeout=timeout) as response:
                 if response.status != 204:
-                    return None, None, f"Expected HTTP 204, got {response.status}."
-                return {"gateway": "Pantheon", "ready": True}, None, ""
+                    return None, None, "Expected HTTP 204. Check SUNBEAM_URL and its endpoint prefix."
+                return {"authenticated": True, "ready": True}, None, ""
         except urllib.error.HTTPError as exc:
-            # Never echo the response body, reason phrase or key into chat.
-            exc.close()
-            errors = {
-                401: "401: Check your Pantheon API key.",
-                403: "403: Sunbeam access denied by Pantheon.",
-                429: "429: Pantheon rate limit reached.",
-            }
-            return None, None, errors.get(exc.code, f"Pantheon returned HTTP {exc.code}.")
+            return None, None, request_error(exc)
         except (OSError, ValueError, HTTPException) as exc:
-            return None, None, f"Pantheon probe failed ({type(exc).__name__})."
+            return None, None, request_error(exc)
 
     def fetch(path: str) -> dict[str, Any]:
         request = urllib.request.Request(f"{base}/{path}", headers=headers)
@@ -175,7 +158,7 @@ def _probe_server(
         if not health or health.get("ready") is False:
             return None, None, "Sunbeam is not ready."
     except (OSError, ValueError, HTTPException) as exc:
-        return None, None, f"Health check failed ({type(exc).__name__})."
+        return None, None, request_error(exc)
     try:
         metrics = fetch("metrics")
     except (OSError, ValueError, HTTPException):
@@ -217,8 +200,8 @@ def cmd_status() -> int:
     lines = [_box_top("Sunbeam Status", badge)]
     if health:
         lines.append(_box_row("Server", f"● Online · {cfg['url']}"))
-        if health.get("gateway") == "Pantheon":
-            lines.append(_box_row("Gateway", "Pantheon · authenticated /v1/fold"))
+        if health.get("authenticated"):
+            lines.append(_box_row("Authentication", "Bearer · GET /v1/fold · HTTP 204"))
         else:
             raw_depths = health.get("exit_depths")
             depths = ",".join(f"L{d}" for d in raw_depths) if isinstance(raw_depths, list) else "?"
@@ -482,7 +465,7 @@ def cmd_fold(file_path: str, query: str) -> int:
             api_key=str(cfg.get("api_key") or ""),
         )
     except Exception as exc:
-        sys.stderr.write(f"Sunbeam request failed: {type(exc).__name__}: {exc}\n")
+        sys.stderr.write(f"{request_error(exc)} Run /sunbeam:status for connection details.\n")
         return 1
 
     print(

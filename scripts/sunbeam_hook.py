@@ -32,7 +32,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from sunbeam_config import USER_AGENT, load_effective_config, normalize_base_url
+from sunbeam_config import load_effective_config, normalize_base_url, request_headers
 
 CACHE_DIR = Path.home() / ".cache" / "sunbeam-claude-plugin"
 STATE_DIR = CACHE_DIR / "state"
@@ -54,6 +54,26 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 _HTTP_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def request_error(exc: Exception) -> str:
+    """Fixed diagnostics: never render remote bodies, reason phrases, URLs or credentials."""
+    if isinstance(exc, urllib.error.HTTPError):
+        code = exc.code
+        # Older Python releases skip the response wrapper when there is no body.
+        if exc.fp is not None:
+            exc.close()
+        errors = {
+            401: "HTTP 401: Check SUNBEAM_API_KEY or the saved API key.",
+            403: "HTTP 403: Ask your administrator to grant Sunbeam access.",
+            404: "HTTP 404: Check SUNBEAM_URL and its endpoint prefix.",
+            405: "HTTP 405: Check SUNBEAM_URL points to the Sunbeam endpoint.",
+            429: "HTTP 429: Rate limit reached. Wait before trying again.",
+        }
+        if 300 <= code < 400:
+            return "Redirect blocked. Set SUNBEAM_URL to the final endpoint directly."
+        return errors.get(code, "Sunbeam request failed. Check the endpoint and server availability.")
+    return "Sunbeam request failed. Check SUNBEAM_URL, credentials, and network connectivity."
 
 
 def _debug(cfg: dict[str, Any], msg: str) -> None:
@@ -285,6 +305,7 @@ def call_sunbeam_fold(
     api_key: str = "",
 ) -> dict[str, Any]:
     root = normalize_base_url(base_url)
+    headers = request_headers(root, api_key)
     url = f"{root}/v1/fold"
     payload = {
         "document": document,
@@ -294,14 +315,9 @@ def call_sunbeam_fold(
         "include_dependencies": True,
         "session_id": session_id or None,
     }
-    headers = {
-        "Content-Type": "application/json",
-        "User-Agent": USER_AGENT,
-    }
+    headers["Content-Type"] = "application/json"
     if session_id:
         headers["x-session-id"] = session_id
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
 
     req = urllib.request.Request(
         url,
@@ -429,7 +445,7 @@ def _fold_single_stream(
             api_key=str(cfg.get("api_key") or ""),
         )
     except Exception as exc:
-        _debug(cfg, f"fail-open on Sunbeam error ({type(exc).__name__}: {exc})")
+        _debug(cfg, f"fail-open: {request_error(exc)}")
         return None
 
     if not isinstance(res, dict):
@@ -637,7 +653,7 @@ def handle_pre_compact(event: dict[str, Any]) -> None:
             api_key=str(cfg.get("api_key") or ""),
         )
     except Exception as exc:
-        _debug(cfg, f"pre-compact fail-open ({type(exc).__name__}: {exc})")
+        _debug(cfg, f"pre-compact fail-open: {request_error(exc)}")
         return
 
     if not isinstance(res, dict):

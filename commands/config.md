@@ -8,7 +8,7 @@ Run `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/sunbeam_cli.py" config` with the use
 
 Safety rules:
 - Parse the user's arguments into discrete tokens and pass each token **individually single-quoted** (never pass unquoted shell metacharacters like `;`, `&`, `|`, `$(...)`, or backticks).
-- If the user asks to configure `api_key`, advise them to set `SUNBEAM_API_KEY` in their environment or run `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/sunbeam_cli.py" setup` directly in their terminal instead of typing secrets into chat.
+- If the user asks to configure a key (`api_key`, `api-key`, or `token`), advise them to set `SUNBEAM_API_KEY` in their environment or run `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/sunbeam_cli.py" setup` directly in their terminal instead of typing secrets into chat.
 
 User arguments: `$ARGUMENTS`
 

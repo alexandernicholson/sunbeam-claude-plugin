@@ -2,7 +2,9 @@
 """Unit & integration tests for sunbeam-claude-plugin (pure Python stdlib)."""
 from __future__ import annotations
 
+import contextlib
 import http.server
+import io
 import json
 import os
 import stat
@@ -11,7 +13,9 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -24,23 +28,31 @@ import sunbeam_hook  # noqa: E402
 class _MockSunbeamHandler(http.server.BaseHTTPRequestHandler):
     last_payload: dict | None = None
     last_headers: dict | None = None
+    last_path: str | None = None
     mode: str = "hit"
 
     probes: list[tuple[str, str | None]] = []
+    probe_bodies: list[bytes] = []
 
     def do_GET(self):
         auth = self.headers.get("Authorization")
         _MockSunbeamHandler.probes.append((self.path, auth))
-        if self.path == "/ai/sunbeam/v1/fold":
+        _MockSunbeamHandler.probe_bodies.append(
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        )
+        if self.path.endswith("/v1/fold"):
+            faults = {"denied": 403, "unauthorized": 401, "limited": 429, "missing": 404, "method": 405, "failed": 500}
             if self.mode == "redirect":
                 self.send_response(302)
                 self.send_header("Location", "/health")
-            elif self.mode == "denied":
-                self.send_response(403, "private diagnostic")
+            elif self.mode in faults:
+                self.send_response(faults[self.mode], "private diagnostic test-credential")
             elif self.mode == "misrouted":
-                self._send_json({"ready": True})
+                self._send_json({"ready": True, "detail": "test-credential"})
                 return
-            elif auth != "Bearer pantheon-test-key":
+            elif self.mode == "accepted":
+                self.send_response(202)
+            elif auth != "Bearer test-credential":
                 self.send_response(401)
             else:
                 self.send_response(204)
@@ -51,16 +63,16 @@ class _MockSunbeamHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Location", "http://127.0.0.1:1/steal")
             self.end_headers()
             return
-        if self.path == "/health":
+        if self.path.endswith("/health"):
             self._send_json({
                 "status": "ok",
                 "ready": True,
                 "backend": "native-cuda",
-                "model": "sunbeam-muse-glimmer",
+                "model": "test-model",
                 "exit_depths": [12, 16],
             })
             return
-        if self.path == "/metrics":
+        if self.path.endswith("/metrics"):
             self._send_json({
                 "total_requests": 12,
                 "total_queries": 18,
@@ -76,11 +88,16 @@ class _MockSunbeamHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path.startswith("/redir"):
             self.send_response(302)
-            self.send_header("Location", "http://127.0.0.1:1/steal")
+            self.send_header("Location", "/health")
+            self.end_headers()
+            return
+        if not self.path.endswith("/v1/fold"):
+            self.send_response(404)
             self.end_headers()
             return
         n = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(n).decode("utf-8"))
+        _MockSunbeamHandler.last_path = self.path
         _MockSunbeamHandler.last_payload = body
         _MockSunbeamHandler.last_headers = {k.lower(): v for k, v in self.headers.items()}
         doc_lines = body["document"].splitlines()
@@ -131,6 +148,7 @@ class TestSunbeamPluginV2(unittest.TestCase):
     def tearDownClass(cls):
         cls.server.shutdown()
         cls.server.server_close()
+        cls.thread.join()
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -141,10 +159,21 @@ class TestSunbeamPluginV2(unittest.TestCase):
                 del os.environ[k]
         os.environ["SUNBEAM_CONFIG_PATH"] = str(self.cfg_path)
         os.environ["SUNBEAM_URL"] = f"http://127.0.0.1:{self.port}"
+        os.environ["HOME"] = self.tmp.name
+        os.environ["NO_PROXY"] = "*"
+        cache = Path(self.tmp.name) / "cache"
+        for patcher in (
+            mock.patch.multiple(sunbeam_hook, CACHE_DIR=cache, STATE_DIR=cache / "state", STATS_FILE=cache / "stats.jsonl"),
+            mock.patch.object(sunbeam_cli, "STATS_FILE", cache / "stats.jsonl"),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
         _MockSunbeamHandler.mode = "hit"
         _MockSunbeamHandler.probes.clear()
+        _MockSunbeamHandler.probe_bodies.clear()
         _MockSunbeamHandler.last_payload = None
         _MockSunbeamHandler.last_headers = None
+        _MockSunbeamHandler.last_path = None
 
     def tearDown(self):
         os.environ.clear()
@@ -315,7 +344,7 @@ class TestSunbeamPluginV2(unittest.TestCase):
         self.assertEqual(sunbeam_hook.estimate_context_tokens({"transcript_path": str(tfile)}), 17400)
 
         # Redirects blocked so Authorization header never leaks cross-origin!
-        with self.assertRaises(Exception):
+        with self.assertRaises(urllib.error.HTTPError) as refused:
             sunbeam_hook.call_sunbeam_fold(
                 base_url=f"http://127.0.0.1:{self.port}/redir",
                 document="a\nb",
@@ -326,6 +355,9 @@ class TestSunbeamPluginV2(unittest.TestCase):
                 timeout_s=2.0,
                 api_key="secret-token",
             )
+        with refused.exception as response:
+            self.assertEqual(response.code, 302)
+        self.assertEqual(_MockSunbeamHandler.probes, [])
 
         # _probe_server works even if user saved URL ending in /v1/fold or /v1/spotlight!
         h, _, err = sunbeam_cli._probe_server(f"http://127.0.0.1:{self.port}/v1/spotlight")
@@ -355,70 +387,237 @@ class TestSunbeamPluginV2(unittest.TestCase):
             })
         )
 
-    def test_pantheon_status_and_config_use_the_free_authenticated_probe(self):
-        root = os.environ["SUNBEAM_URL"] + "/ai/sunbeam"
-        os.environ["SUNBEAM_API_KEY"] = "pantheon-test-key"
-        for command, suffix, expected in [
-            ("status", "", "ACTIVE"),
-            ("config", "/v1/", "online"),
-            ("status", "/v1/fold", "authenticated /v1/fold"),
-        ]:
-            with self.subTest(command=command, suffix=suffix):
-                os.environ["SUNBEAM_URL"] = root + suffix
+    def test_authenticated_probes_and_folds_accept_any_prefix_and_version_suffix(self):
+        base = os.environ["SUNBEAM_URL"]
+        for prefix in ("", "/context", "/services/folding"):
+            for suffix in ("", "/", "/v1", "/v1/", "/v1/fold/", "/v1/spotlight/"):
+                with self.subTest(prefix=prefix, suffix=suffix):
+                    endpoint = base + prefix + suffix
+                    health, metrics, error = sunbeam_cli._probe_server(endpoint, api_key="test-credential")
+                    self.assertEqual(error, "")
+                    self.assertTrue(health["authenticated"])
+                    self.assertIsNone(metrics)
+                    self.assertEqual(_MockSunbeamHandler.probes[-1], (prefix + "/v1/fold", "Bearer test-credential"))
+                    self.assertEqual(_MockSunbeamHandler.probe_bodies[-1], b"")
+                    sunbeam_hook.call_sunbeam_fold(
+                        endpoint, "one\ntwo\nthree", "query", "high", 0.2, "test-session", 2.0,
+                        api_key="test-credential",
+                    )
+                    self.assertEqual(_MockSunbeamHandler.last_path, prefix + "/v1/fold")
+                    self.assertEqual(_MockSunbeamHandler.last_headers["authorization"], "Bearer test-credential")
+
+    def test_authenticated_status_and_config_show_no_model_metrics_or_key_fragments(self):
+        os.environ["SUNBEAM_API_KEY"] = "test-credential"
+        os.environ["SUNBEAM_URL"] += "/services/folding/v1"
+        for command, expected in (("status", "Bearer · GET /v1/fold · HTTP 204"), ("config", "online")):
+            with self.subTest(command=command):
                 output = subprocess.check_output(
                     [sys.executable, str(ROOT / "scripts" / "sunbeam_cli.py"), command], text=True
                 )
                 self.assertIn(expected, output)
                 self.assertNotIn("Server Traffic", output)
-                self.assertNotIn("pantheon-test-key", output)
-        self.assertEqual(_MockSunbeamHandler.probes, [("/ai/sunbeam/v1/fold", "Bearer pantheon-test-key")] * 3)
+                self.assertNotIn("Model", output)
+                self.assertNotIn("test-credential", output)
+                self.assertNotIn("test••••", output)
+        self.assertEqual(_MockSunbeamHandler.probes, [("/services/folding/v1/fold", "Bearer test-credential")] * 2)
+        self.assertEqual(_MockSunbeamHandler.probe_bodies, [b"", b""])
         self.assertIsNone(_MockSunbeamHandler.last_payload)
 
-    def test_pantheon_status_fails_closed_for_auth_errors_and_redirects(self):
-        base = os.environ["SUNBEAM_URL"] + "/ai/sunbeam"
-        for mode, key, expected in [
-            ("hit", "", "SUNBEAM_API_KEY"),
+    def test_authenticated_status_requires_exact_204_and_never_follows_redirects(self):
+        for mode, key, expected in (
             ("hit", "wrong-key", "401"),
-            ("denied", "pantheon-test-key", "403"),
-            ("redirect", "pantheon-test-key", "302"),
-            ("misrouted", "pantheon-test-key", "200"),
-        ]:
-            with self.subTest(mode=mode, expected=expected):
+            ("denied", "test-credential", "403"),
+            ("limited", "test-credential", "429"),
+            ("missing", "test-credential", "404"),
+            ("method", "test-credential", "405"),
+            ("redirect", "test-credential", "Redirect blocked"),
+            ("misrouted", "test-credential", "Expected HTTP 204"),
+            ("accepted", "test-credential", "Expected HTTP 204"),
+            ("failed", "test-credential", "server availability"),
+        ):
+            with self.subTest(mode=mode):
                 _MockSunbeamHandler.mode = mode
-                health, metrics, error = sunbeam_cli._probe_server(base, api_key=key)
+                health, metrics, error = sunbeam_cli._probe_server(os.environ["SUNBEAM_URL"], api_key=key)
                 self.assertIsNone(health)
                 self.assertIsNone(metrics)
                 self.assertIn(expected, error)
                 self.assertNotIn("private diagnostic", error)
-                self.assertNotIn("pantheon-test-key", error)
-        self.assertEqual([p for p, _ in _MockSunbeamHandler.probes], ["/ai/sunbeam/v1/fold"] * 4)
+                self.assertNotIn(key, error)
+        self.assertEqual([p for p, _ in _MockSunbeamHandler.probes], ["/v1/fold"] * 9)
+        self.assertIsNone(_MockSunbeamHandler.last_payload)
 
-    def test_status_does_not_reuse_another_servers_key_or_an_invalid_url(self):
-        native = os.environ["SUNBEAM_URL"]
-        root = native + "/ai/sunbeam"
-        sunbeam_config.update_setting("url", native)
-        sunbeam_config.update_setting("api-key", "native-only")
-        os.environ["SUNBEAM_URL"] = root
+    def test_endpoint_changes_clear_saved_credentials_but_equivalent_urls_keep_them(self):
+        base = os.environ["SUNBEAM_URL"]
+        sunbeam_config.update_setting("url", base + "/context")
+        sunbeam_config.update_setting("api-key", "saved-credential")
+        os.environ["SUNBEAM_URL"] = base + "/context/v1/fold/"
         cfg, _ = sunbeam_config.load_effective_config()
-        self.assertIn("SUNBEAM_API_KEY", sunbeam_cli._probe_config(cfg)[2])
+        self.assertEqual(cfg["api_key"], "saved-credential")
+        sunbeam_config.update_setting("url", base + "/context/v1/")
+        self.assertEqual(sunbeam_config.load_saved_config()["api_key"], "saved-credential")
 
-        sunbeam_config.update_setting("url", root)
-        self.assertFalse(sunbeam_config.load_saved_config()["api_key"])
-        os.environ["SUNBEAM_API_KEY"] = "pantheon-test-key"
-        for invalid in ("http://example.org/ai/sunbeam", root + "?key=private", root + "#private"):
-            os.environ["SUNBEAM_URL"] = invalid
-            cfg, _ = sunbeam_config.load_effective_config()
-            self.assertIn("Invalid Sunbeam URL", sunbeam_cli._probe_config(cfg)[2])
-        self.assertEqual(_MockSunbeamHandler.probes, [])
-
-    def test_native_probe_does_not_send_the_pantheon_key(self):
-        health, metrics, error = sunbeam_cli._probe_server(
-            os.environ["SUNBEAM_URL"], api_key="pantheon-test-key"
-        )
+        os.environ["SUNBEAM_URL"] = base + "/services/folding"
+        cfg, _ = sunbeam_config.load_effective_config()
+        self.assertEqual(cfg["api_key"], "")
+        health, _, error = sunbeam_cli._probe_config(cfg)
         self.assertEqual(error, "")
-        self.assertTrue(health["ready"])
-        self.assertEqual(metrics["total_requests"], 12)
-        self.assertEqual(_MockSunbeamHandler.probes, [("/health", None), ("/metrics", None)])
+        self.assertEqual(health["model"], "test-model")
+        self.assertEqual(_MockSunbeamHandler.probes, [("/services/folding/health", None), ("/services/folding/metrics", None)])
+        os.environ["SUNBEAM_API_KEY"] = "test-credential"
+        cfg, _ = sunbeam_config.load_effective_config()
+        self.assertEqual(sunbeam_cli._probe_config(cfg)[2], "")
+
+        sunbeam_config.update_setting("url", base + "/services/folding")
+        self.assertEqual(sunbeam_config.load_saved_config()["api_key"], "")
+        self.assertEqual(sunbeam_config.load_saved_config()["url"], base + "/services/folding")
+
+    def test_setup_preserves_keys_only_for_the_same_normalized_endpoint(self):
+        base = os.environ.pop("SUNBEAM_URL")
+        for entered, expected_key, expected_path in (
+            (base + "/context/v1/fold/", "test-credential", "/context/v1/fold"),
+            (base + "/services/folding", "", "/services/folding/health"),
+        ):
+            with self.subTest(entered=entered):
+                sunbeam_config.update_setting("url", base + "/context")
+                sunbeam_config.update_setting("api-key", "test-credential")
+                _MockSunbeamHandler.probes.clear()
+                output = io.StringIO()
+                with mock.patch("builtins.input", side_effect=[entered, "", ""]), \
+                        mock.patch.object(sunbeam_cli.getpass, "getpass", return_value=""), \
+                        contextlib.redirect_stdout(output):
+                    self.assertEqual(sunbeam_cli.cmd_setup(), 0)
+                self.assertEqual(sunbeam_config.load_saved_config()["api_key"], expected_key)
+                self.assertEqual(_MockSunbeamHandler.probes[0][0], expected_path)
+                self.assertEqual(_MockSunbeamHandler.probes[0][1], "Bearer test-credential" if expected_key else None)
+                self.assertNotIn("test-credential", output.getvalue())
+
+    def test_malformed_urls_fail_before_status_or_fold_can_send_credentials(self):
+        invalid_urls = (
+            "not-a-url", "ftp://example.org", "https://", "https://example.org:bad",
+            "https://example.org:65536", "https://example.org:0", "https://example.org:",
+            "http://[::1", "http://[::1]other", "https://bad_host.example",
+            "https://example.org?private=hidden", "https://example.org#hidden",
+            "https://user:hidden@example.org", "https://@example.org",
+            "https://example.org/a\nb", "https://example.org\\hidden",
+            "https://example.org/%invalid", "https://example.org/?",
+        )
+        with mock.patch.object(sunbeam_hook._HTTP_OPENER, "open") as opener:
+            for endpoint in invalid_urls:
+                with self.subTest(endpoint=endpoint):
+                    health, metrics, error = sunbeam_cli._probe_server(endpoint, api_key="test-credential")
+                    self.assertIsNone(health)
+                    self.assertIsNone(metrics)
+                    self.assertTrue(error)
+                    self.assertNotIn("hidden", error)
+                    with self.assertRaises(ValueError):
+                        sunbeam_hook.call_sunbeam_fold(endpoint, "document", "query", "high", 0.2, "s", 2.0, "test-credential")
+            opener.assert_not_called()
+
+        for endpoint in invalid_urls:
+            os.environ["SUNBEAM_URL"] = endpoint
+            cfg, _ = sunbeam_config.load_effective_config()
+            self.assertEqual(cfg["url"], "")
+
+    def test_invalid_saved_url_and_reset_never_fall_back_with_a_stale_key(self):
+        self.cfg_path.write_text(json.dumps({"url": "https://invalid:port", "api_key": "saved-credential"}))
+        os.environ.pop("SUNBEAM_URL")
+        for cfg in (sunbeam_config.load_saved_config(), sunbeam_config.reset_config()):
+            self.assertEqual(cfg["url"], "")
+            with mock.patch.object(sunbeam_hook._HTTP_OPENER, "open") as opener:
+                self.assertIn("Invalid Sunbeam URL", sunbeam_cli._probe_config(cfg)[2])
+                opener.assert_not_called()
+
+    def test_http_bearer_is_blocked_for_remote_lan_and_loopback_lookalikes(self):
+        with mock.patch.object(sunbeam_hook._HTTP_OPENER, "open") as opener:
+            for endpoint in (
+                "http://example.org", "http://example.org/context",
+                "http://192.168.1.10:8091", "http://10.0.0.10",
+                "http://localhost.example.org", "http://127.0.0.1.example.org",
+                "http://[2001:db8::1]", "http://2130706433",
+            ):
+                with self.subTest(endpoint=endpoint):
+                    health, metrics, error = sunbeam_cli._probe_server(endpoint, api_key="test-credential")
+                    self.assertIsNone(health)
+                    self.assertIsNone(metrics)
+                    self.assertIn("HTTPS is required", error)
+                    with self.assertRaisesRegex(ValueError, "HTTPS is required"):
+                        sunbeam_hook.call_sunbeam_fold(endpoint, "document", "query", "high", 0.2, "s", 2.0, "test-credential")
+            opener.assert_not_called()
+
+    def test_https_and_real_loopback_use_bearer_for_both_status_and_fold(self):
+        with mock.patch.object(sunbeam_hook._HTTP_OPENER, "open") as opener:
+            response = opener.return_value.__enter__.return_value
+            response.status = 204
+            response.read.return_value = b'{"folded_document":"one","n_kept":1}'
+            for endpoint in (
+                "https://fold.example.org", "https://another.example.net/arbitrary/prefix",
+                "http://127.0.0.2:8091", "http://localhost:8091", "http://[::1]:8091",
+            ):
+                with self.subTest(endpoint=endpoint):
+                    self.assertEqual(sunbeam_cli._probe_server(endpoint, api_key="test-credential")[2], "")
+                    request = opener.call_args.args[0]
+                    self.assertEqual(request.full_url, endpoint + "/v1/fold")
+                    self.assertEqual(request.get_method(), "GET")
+                    self.assertIsNone(request.data)
+                    self.assertEqual(request.get_header("Authorization"), "Bearer test-credential")
+                    sunbeam_hook.call_sunbeam_fold(endpoint, "document", "query", "high", 0.2, "s", 2.0, "test-credential")
+                    request = opener.call_args.args[0]
+                    self.assertEqual(request.full_url, endpoint + "/v1/fold")
+                    self.assertEqual(request.get_method(), "POST")
+                    self.assertEqual(request.get_header("Authorization"), "Bearer test-credential")
+
+    def test_native_mode_keeps_model_metrics_and_uncredentialed_lan_requests(self):
+        base = os.environ["SUNBEAM_URL"]
+        for prefix in ("", "/context", "/services/folding"):
+            health, metrics, error = sunbeam_cli._probe_server(base + prefix + "/v1/")
+            self.assertEqual(error, "")
+            self.assertEqual(health["model"], "test-model")
+            self.assertEqual(metrics["total_requests"], 12)
+            self.assertEqual(_MockSunbeamHandler.probes[-2:], [(prefix + "/health", None), (prefix + "/metrics", None)])
+        with mock.patch.object(sunbeam_hook._HTTP_OPENER, "open") as opener:
+            response = opener.return_value.__enter__.return_value
+            response.read.return_value = b'{"ready":true,"model":"lan-model"}'
+            health, _, error = sunbeam_cli._probe_server("http://192.168.1.10:8091/context")
+            self.assertEqual(error, "")
+            self.assertEqual(health["model"], "lan-model")
+            sunbeam_hook.call_sunbeam_fold("http://192.168.1.10:8091/context", "document", "query", "high", 0.2, "s", 2.0)
+            for call in opener.call_args_list:
+                self.assertIsNone(call.args[0].get_header("Authorization"))
+
+    def test_invalid_credentials_and_untrusted_errors_never_leak_to_output(self):
+        for key in ("test\r\nInjected: credential", "test credential", "credential\u2600"):
+            with self.subTest(key=key), mock.patch.object(sunbeam_hook._HTTP_OPENER, "open") as opener:
+                self.assertIn("Invalid API key", sunbeam_cli._probe_server(os.environ["SUNBEAM_URL"], api_key=key)[2])
+                with self.assertRaises(ValueError):
+                    sunbeam_hook.call_sunbeam_fold(os.environ["SUNBEAM_URL"], "document", "query", "high", 0.2, "s", 2.0, key)
+                opener.assert_not_called()
+        for key in ("tiny", "test-credential", "very-long-synthetic-credential"):
+            masked = sunbeam_cli._mask_key(key)
+            self.assertNotIn(key, masked)
+            if len(key) > 8:
+                self.assertNotIn(key[:4], masked)
+                self.assertNotIn(key[-4:], masked)
+
+        os.environ["SUNBEAM_API_KEY"] = "test-credential"
+        os.environ["SUNBEAM_DEBUG"] = "true"
+        source = Path(self.tmp.name) / "document.txt"
+        source.write_text("one\ntwo\nthree")
+        errors = (
+            urllib.error.HTTPError("https://example.org/test-credential", 403, "private diagnostic test-credential", {}, None),
+            ValueError("private diagnostic test-credential"),
+        )
+        for error in errors:
+            output = io.StringIO()
+            with mock.patch.object(sunbeam_hook._HTTP_OPENER, "open", side_effect=error), contextlib.redirect_stderr(output):
+                self.assertEqual(sunbeam_cli.cmd_fold(str(source), "query"), 1)
+                self.assertIsNone(sunbeam_hook.handle_post_tool({
+                    "session_id": "redaction", "tool_name": "Bash",
+                    "tool_input": {"command": "build"},
+                    "tool_response": {"stdout": "\n".join("output" for _ in range(150))},
+                }))
+            self.assertNotIn("test-credential", output.getvalue())
+            self.assertNotIn("private diagnostic", output.getvalue())
+            self.assertIn("Sunbeam", output.getvalue())
 
     def test_aesthetic_cli_status_and_config(self):
         env = dict(os.environ)

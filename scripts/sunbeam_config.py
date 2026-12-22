@@ -9,6 +9,7 @@ Priority (highest to lowest):
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import math
 import os
@@ -16,9 +17,9 @@ import re
 import tempfile
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlsplit
 
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 USER_AGENT = f"sunbeam-claude-plugin/{VERSION}"
 
 CONFIG_DIR = Path.home() / ".config" / "sunbeam-claude-plugin"
@@ -155,28 +156,63 @@ def _config_path() -> Path:
 
 
 def normalize_base_url(raw: str) -> str:
-    """Normalize a native endpoint or Pantheon gateway to its unversioned root."""
-    v = str(raw).strip().rstrip("/")
-    parsed = urlparse(v)
-    if parsed.scheme not in ("http", "https"):
-        raise ValueError("url must start with http:// or https://")
-    if not parsed.hostname:
-        raise ValueError("url must include a valid hostname")
-    if parsed.username or parsed.password:
-        raise ValueError("url must not contain embedded credentials (use SUNBEAM_API_KEY instead)")
-    if parsed.query or parsed.fragment:
-        raise ValueError("url must not contain query parameters or fragments")
+    """Normalize any endpoint prefix to its unversioned root, without credentials."""
+    v = str(raw).strip()
+    if not v or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in v) or "\\" in v:
+        raise ValueError("Invalid Sunbeam URL. Use an HTTP or HTTPS server URL.")
+    try:
+        parsed = urlsplit(v)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        raise ValueError("Invalid Sunbeam URL. Check the hostname and port.") from None
+    if parsed.scheme not in ("http", "https") or not hostname:
+        raise ValueError("Invalid Sunbeam URL. Use an HTTP or HTTPS server URL.")
+    if "@" in parsed.netloc:
+        raise ValueError("URL must not contain credentials. Use SUNBEAM_API_KEY instead.")
+    if "?" in v or "#" in v:
+        raise ValueError("URL must not contain query parameters or fragments.")
+    try:
+        v.encode("ascii")
+        ipaddress.ip_address(hostname)
+    except UnicodeEncodeError:
+        raise ValueError("Invalid Sunbeam URL. Use an ASCII hostname and encoded path.") from None
+    except ValueError:
+        if len(hostname) > 253 or not all(
+            re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+            for label in hostname.rstrip(".").split(".")
+        ):
+            raise ValueError("Invalid Sunbeam URL. Check the hostname.") from None
+    if port == 0 or parsed.netloc.endswith(":"):
+        raise ValueError("Invalid Sunbeam URL. Check the port.")
+    if parsed.netloc.startswith("[") and not re.fullmatch(r"\[[^\]]+\](?::[0-9]+)?", parsed.netloc):
+        raise ValueError("Invalid Sunbeam URL. Check the hostname and port.")
+    if re.search(r"%(?![0-9A-Fa-f]{2})", parsed.path):
+        raise ValueError("Invalid Sunbeam URL. Check percent-encoded path characters.")
     path = parsed.path.rstrip("/")
-    for suffix in ("/v1/fold", "/v1/spotlight"):
+    for suffix in ("/v1/fold", "/v1/spotlight", "/v1"):
         if path.endswith(suffix):
             path = path[: -len(suffix)]
             break
-    if path.endswith("/ai/sunbeam/v1"):
-        path = path[:-3]
-    if (path.endswith("/ai/sunbeam") and parsed.scheme != "https"
-            and parsed.hostname not in ("localhost", "127.0.0.1", "::1")):
-        raise ValueError("Use HTTPS for a remote Pantheon endpoint")
-    return f"{parsed.scheme}://{parsed.netloc}{path}".rstrip("/")
+    return f"{parsed.scheme}://{parsed.netloc.lower()}{path}".rstrip("/")
+
+
+def request_headers(root: str, api_key: str = "") -> dict[str, str]:
+    """Allow bearer credentials only over HTTPS or to literal loopback/localhost."""
+    headers = {"User-Agent": USER_AGENT}
+    if not api_key:
+        return headers
+    parsed = urlsplit(root)
+    try:
+        loopback = ipaddress.ip_address(parsed.hostname or "").is_loopback
+    except ValueError:
+        loopback = parsed.hostname == "localhost"
+    if parsed.scheme != "https" and not loopback:
+        raise ValueError("HTTPS is required for API keys except on loopback. Update SUNBEAM_URL.")
+    if any(ord(c) <= 32 or ord(c) >= 127 for c in api_key):
+        raise ValueError("Invalid API key. Set SUNBEAM_API_KEY to a valid bearer credential.")
+    headers["Authorization"] = f"Bearer {api_key}"
+    return headers
 
 
 def parse_bool(raw: Any) -> bool:
@@ -360,10 +396,9 @@ def update_setting(alias: str, raw_val: str) -> tuple[str, Any, dict[str, Any]]:
 def reset_config(keep_url: bool = True) -> dict[str, Any]:
     prev = load_saved_config()
     cfg = dict(DEFAULTS)
-    if keep_url and prev.get("url"):
+    if keep_url:
         cfg["url"] = prev["url"]
-    if keep_url and prev.get("api_key"):
-        cfg["api_key"] = prev["api_key"]
+        cfg["api_key"] = prev["api_key"] if prev["url"] else ""
     save_config(cfg)
     return cfg
 
