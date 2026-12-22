@@ -3,16 +3,20 @@
 Sunbeam Claude Code Plugin — Configuration & Presets Store (pure Python 3 stdlib).
 
 Priority (highest to lowest):
-  1. Environment variables (`SUNBEAM_*`) — ideal for per-session overrides
+  1. Environment variables (`SUNBEAM_*`) — ideal for per-session overrides & secrets
   2. Persistent user config (`~/.config/sunbeam-claude-plugin/config.json`, mode 0600)
   3. Flagship defaults (`balanced` preset — highest-ROI settings active on install)
 """
 from __future__ import annotations
 
 import json
+import math
 import os
+import re
+import tempfile
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 CONFIG_DIR = Path.home() / ".config" / "sunbeam-claude-plugin"
 CONFIG_FILE = CONFIG_DIR / "config.json"
@@ -64,11 +68,11 @@ PRESETS: dict[str, dict[str, Any]] = {
         "description": "Raw tool outputs — Sunbeam on PreCompact anchor only",
         "effort": "high",
         "budget": 0.22,
-        "min_lines": 999999,
+        "min_lines": 100,
         "min_context_tokens": 0,
         "high_context_tokens": 0,
         "high_context_budget": 0.14,
-        "high_context_min_lines": 999999,
+        "high_context_min_lines": 60,
         "compact_anchor": True,
         "compact_budget": 0.14,
         "compact_max_chars": 16000,
@@ -86,7 +90,6 @@ DEFAULTS: dict[str, Any] = {
     **{k: v for k, v in PRESETS["balanced"].items() if k != "description"},
 }
 
-# Friendly CLI / slash-command aliases -> canonical config key
 KEY_ALIASES: dict[str, str] = {
     "url": "url",
     "endpoint": "url",
@@ -124,28 +127,49 @@ KEY_ALIASES: dict[str, str] = {
     "debug": "debug",
 }
 
-ENV_MAP: list[tuple[str, str, str]] = [
-    ("SUNBEAM_URL", "url", "str"),
-    ("SUNBEAM_API_KEY", "api_key", "str"),
-    ("SUNBEAM_EFFORT", "effort", "effort"),
-    ("SUNBEAM_BUDGET", "budget", "ratio"),
-    ("SUNBEAM_MIN_LINES", "min_lines", "int_pos"),
-    ("SUNBEAM_MIN_CONTEXT_TOKENS", "min_context_tokens", "int_nonneg"),
-    ("SUNBEAM_HIGH_CONTEXT_TOKENS", "high_context_tokens", "int_nonneg"),
-    ("SUNBEAM_HIGH_CONTEXT_BUDGET", "high_context_budget", "ratio"),
-    ("SUNBEAM_HIGH_CONTEXT_MIN_LINES", "high_context_min_lines", "int_pos"),
-    ("SUNBEAM_COMPACT_ANCHOR", "compact_anchor", "bool"),
-    ("SUNBEAM_COMPACT_BUDGET", "compact_budget", "ratio"),
-    ("SUNBEAM_COMPACT_MAX_CHARS", "compact_max_chars", "int_pos"),
-    ("SUNBEAM_TOOLS", "tools", "tools"),
-    ("SUNBEAM_TIMEOUT_MS", "timeout_ms", "int_pos"),
-    ("SUNBEAM_DEBUG", "debug", "bool"),
+ENV_MAP: list[tuple[str, str]] = [
+    ("SUNBEAM_URL", "url"),
+    ("SUNBEAM_API_KEY", "api_key"),
+    ("SUNBEAM_EFFORT", "effort"),
+    ("SUNBEAM_BUDGET", "budget"),
+    ("SUNBEAM_MIN_LINES", "min_lines"),
+    ("SUNBEAM_MIN_CONTEXT_TOKENS", "min_context_tokens"),
+    ("SUNBEAM_HIGH_CONTEXT_TOKENS", "high_context_tokens"),
+    ("SUNBEAM_HIGH_CONTEXT_BUDGET", "high_context_budget"),
+    ("SUNBEAM_HIGH_CONTEXT_MIN_LINES", "high_context_min_lines"),
+    ("SUNBEAM_COMPACT_ANCHOR", "compact_anchor"),
+    ("SUNBEAM_COMPACT_BUDGET", "compact_budget"),
+    ("SUNBEAM_COMPACT_MAX_CHARS", "compact_max_chars"),
+    ("SUNBEAM_TOOLS", "tools"),
+    ("SUNBEAM_TIMEOUT_MS", "timeout_ms"),
+    ("SUNBEAM_DEBUG", "debug"),
 ]
 
 
 def _config_path() -> Path:
     override = os.environ.get("SUNBEAM_CONFIG_PATH", "").strip()
     return Path(override) if override else CONFIG_FILE
+
+
+def normalize_base_url(raw: str) -> str:
+    """Validates `http(s)://host[:port][/prefix]` and strips trailing `/v1/fold` or `/v1/spotlight`."""
+    v = str(raw).strip().rstrip("/")
+    parsed = urlparse(v)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("url must start with http:// or https://")
+    if not parsed.hostname:
+        raise ValueError("url must include a valid hostname")
+    if parsed.username or parsed.password:
+        raise ValueError("url must not contain embedded credentials (use SUNBEAM_API_KEY instead)")
+    if parsed.query or parsed.fragment:
+        raise ValueError("url must not contain query parameters or fragments")
+    path = parsed.path.rstrip("/")
+    for suffix in ("/v1/fold", "/v1/spotlight"):
+        if path.endswith(suffix):
+            path = path[: -len(suffix)]
+            break
+    netloc = parsed.netloc
+    return f"{parsed.scheme}://{netloc}{path}".rstrip("/")
 
 
 def parse_bool(raw: Any) -> bool:
@@ -168,7 +192,7 @@ def parse_tools(raw: Any) -> list[str]:
             return []
         if s.lower() in ("all", "*"):
             return ["Read", "Bash", "Grep"]
-        items = [p.strip() for p in s.replace("|", ",").split(",")]
+        items = [p.strip() for p in re.split(r"[,|\s]+", s)]
     valid = {"read": "Read", "bash": "Bash", "grep": "Grep"}
     out: list[str] = []
     for it in items:
@@ -182,51 +206,62 @@ def parse_tools(raw: Any) -> list[str]:
     return out
 
 
+def _finite_float(raw: Any, key: str) -> float:
+    if isinstance(raw, bool):
+        raise ValueError(f"{key} must be a number, not boolean")
+    v = float(raw)
+    if not math.isfinite(v):
+        raise ValueError(f"{key} must be a finite number")
+    return v
+
+
 def coerce_value(key: str, raw: Any) -> Any:
     if key == "url":
-        v = str(raw).strip().rstrip("/")
-        if not v.startswith(("http://", "https://")):
-            raise ValueError("url must start with http:// or https://")
-        return v
+        return normalize_base_url(str(raw))
     if key == "api_key":
-        return str(raw).strip()
+        s = str(raw).strip()
+        return "" if s.lower() in ("none", "clear", "unset") else s
     if key in ("enabled", "compact_anchor", "debug"):
         return parse_bool(raw)
     if key == "effort":
         v = str(raw).strip().lower()
+        if v == "medium":
+            v = "med"
         if v not in ("low", "med", "high"):
             raise ValueError("effort must be one of: low, med, high")
         return v
     if key in ("budget", "high_context_budget", "compact_budget"):
-        v = float(raw)
-        if v > 1.0 and v <= 95.0:
-            v = v / 100.0  # Allow human-friendly `22` as `0.22`
+        v = _finite_float(raw, key)
+        if 1.0 < v <= 95.0:
+            v = v / 100.0
         if not (0.05 <= v <= 0.95):
             raise ValueError(f"{key} must be between 0.05 and 0.95 (or 5..95%)")
         return round(v, 3)
     if key in ("min_lines", "high_context_min_lines"):
-        v = int(float(raw))
-        if v < 20:
-            raise ValueError(f"{key} must be >= 20")
+        v = int(_finite_float(raw, key))
+        if v < 20 or v > 100000:
+            raise ValueError(f"{key} must be between 20 and 100000")
         return v
     if key in ("min_context_tokens", "high_context_tokens"):
+        if isinstance(raw, bool):
+            raise ValueError(f"{key} must be a non-negative integer")
         s = str(raw).strip().lower()
         if s.endswith("k"):
-            v = int(float(s[:-1]) * 1000)
+            v = int(_finite_float(s[:-1], key) * 1000)
         else:
-            v = int(float(s))
+            v = int(_finite_float(s, key))
         if v < 0:
             raise ValueError(f"{key} must be >= 0")
         return v
     if key == "compact_max_chars":
-        v = int(float(raw))
+        v = int(_finite_float(raw, key))
         if v < 1000 or v > 100000:
             raise ValueError("compact_max_chars must be between 1000 and 100000")
         return v
     if key == "timeout_ms":
-        v = int(float(raw))
-        if v < 1000 or v > 120000:
-            raise ValueError("timeout_ms must be between 1000 and 120000")
+        v = int(_finite_float(raw, key))
+        if v < 1000 or v > 30000:
+            raise ValueError("timeout_ms must be between 1000 and 30000")
         return v
     if key == "tools":
         return parse_tools(raw)
@@ -241,10 +276,16 @@ def load_saved_config() -> dict[str, Any]:
             raw = json.loads(p.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
                 for k, v in raw.items():
+                    if k == "preset":
+                        continue
                     if k in cfg:
-                        cfg[k] = v
+                        try:
+                            cfg[k] = coerce_value(k, v)
+                        except (ValueError, TypeError):
+                            pass
         except Exception:
             pass
+    cfg["preset"] = detect_preset(cfg)
     return cfg
 
 
@@ -255,19 +296,20 @@ def save_config(cfg: dict[str, Any]) -> Path:
         os.chmod(p.parent, 0o700)
     except OSError:
         pass
-    tmp = p.with_suffix(".tmp")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd, tmp_name = tempfile.mkstemp(dir=str(p.parent), prefix=".cfg-", suffix=".tmp")
+    tmp = Path(tmp_name)
     try:
+        os.chmod(tmp, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(cfg, f, indent=2)
             f.write("\n")
+        os.replace(tmp, p)
     except Exception:
         try:
-            tmp.unlink()
+            tmp.unlink(missing_ok=True)
         except OSError:
             pass
         raise
-    os.replace(tmp, p)
     return p
 
 
@@ -331,7 +373,7 @@ def load_effective_config() -> tuple[dict[str, Any], dict[str, str]]:
         except ValueError:
             pass
 
-    for env_name, key, _kind in ENV_MAP:
+    for env_name, key in ENV_MAP:
         raw = os.environ.get(env_name)
         if raw is None or not raw.strip():
             continue

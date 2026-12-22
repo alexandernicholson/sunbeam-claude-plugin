@@ -4,10 +4,12 @@ argument-hint: "[show | preset <balanced|aggressive|light|compaction-only> | set
 allowed-tools: Bash
 ---
 
-Run the Sunbeam configuration interface with the user's arguments and display the formatted configuration panel verbatim inside a code block so alignment is preserved:
+Run `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/sunbeam_cli.py" config` with the user's arguments below.
 
-```bash
-python3 "${CLAUDE_PLUGIN_ROOT}/scripts/sunbeam_cli.py" config $ARGUMENTS
-```
+Safety rules:
+- Parse the user's arguments into discrete tokens and pass each token **individually single-quoted** (never pass unquoted shell metacharacters like `;`, `&`, `|`, `$(...)`, or backticks).
+- If the user asks to configure `api_key`, advise them to set `SUNBEAM_API_KEY` in their environment or run `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/sunbeam_cli.py" setup` directly in their terminal instead of typing secrets into chat.
 
-If the user called `/sunbeam:config` with no arguments and wants to change settings interactively, ask them which preset or setting they'd like to adjust (e.g., server URL, preset, budget, context threshold, or compaction anchor) and apply it with `sunbeam_cli.py config ...`.
+User arguments: `$ARGUMENTS`
+
+Display the formatted configuration panel verbatim inside a fenced code block so box alignment is preserved. If no arguments were provided and the user wants to adjust settings, ask which preset or key they want to change and apply it with `sunbeam_cli.py config`.

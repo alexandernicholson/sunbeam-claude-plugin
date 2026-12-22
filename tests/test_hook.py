@@ -27,6 +27,11 @@ class _MockSunbeamHandler(http.server.BaseHTTPRequestHandler):
     mode: str = "hit"
 
     def do_GET(self):
+        if self.path == "/redirect-test":
+            self.send_response(302)
+            self.send_header("Location", "http://127.0.0.1:1/steal")
+            self.end_headers()
+            return
         if self.path == "/health":
             self._send_json({
                 "status": "ok",
@@ -50,6 +55,11 @@ class _MockSunbeamHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_POST(self):
+        if self.path.startswith("/redir"):
+            self.send_response(302)
+            self.send_header("Location", "http://127.0.0.1:1/steal")
+            self.end_headers()
+            return
         n = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(n).decode("utf-8"))
         _MockSunbeamHandler.last_payload = body
@@ -240,7 +250,7 @@ class TestSunbeamPluginV2(unittest.TestCase):
     def test_read_narrow_limit_bypass_and_no_hits_and_fail_open(self):
         sid = "test-guards"
         doc = "\n".join(f"def fn_{i}(): return {i}" for i in range(150))
-        # Narrow Read(limit=60) bypasses folding so Claude can zoom in
+        # Narrow Read(limit=60) and explicit Read(offset=120, limit=120) both bypass folding!
         skipped = sunbeam_hook.handle_post_tool({
             "session_id": sid,
             "tool_name": "Read",
@@ -248,6 +258,59 @@ class TestSunbeamPluginV2(unittest.TestCase):
             "tool_response": {"type": "text", "file": {"filePath": "/repo/app.py", "content": doc}},
         })
         self.assertIsNone(skipped)
+        skipped_zoom = sunbeam_hook.handle_post_tool({
+            "session_id": sid,
+            "tool_name": "Read",
+            "tool_input": {"file_path": "/repo/app.py", "offset": 120, "limit": 120},
+            "tool_response": {"type": "text", "file": {"filePath": "/repo/app.py", "content": doc}},
+        })
+        self.assertIsNone(skipped_zoom)
+
+        # Bash with 1-line stdout and 160-line stderr MUST fold stderr cleanly!
+        err_out = "\n".join(f"error[E00{i}]: compiler failure line {i}" for i in range(160))
+        bash_err = sunbeam_hook.handle_post_tool({
+            "session_id": sid,
+            "tool_name": "Bash",
+            "tool_input": {"command": "cargo check"},
+            "tool_response": {"stdout": "ok\n", "stderr": err_out},
+        })
+        self.assertIsNotNone(bash_err)
+        self.assertEqual(bash_err["hookSpecificOutput"]["updatedToolOutput"]["stdout"], "ok\n")
+        self.assertIn("Sunbeam · Bash", bash_err["hookSpecificOutput"]["updatedToolOutput"]["stderr"])
+
+        # Real Claude Code JSONL: tool_result inside role="user" must NOT overwrite latest_user
+        tfile = Path(self.tmp.name) / "real_cc.jsonl"
+        tfile.write_text(
+            "\n".join([
+                json.dumps({"message": {"role": "user", "content": "Fix auth bug"}}),
+                json.dumps({"message": {"role": "assistant", "usage": {"input_tokens": 5000, "cache_read_input_tokens": 12000, "output_tokens": 400}, "content": [{"type": "text", "text": "Reading"}]}}),
+                json.dumps({"message": {"role": "user", "content": [{"type": "tool_result", "content": "RAW_TOOL_DUMP_NOT_A_USER_PROMPT"}]}}),
+            ]),
+            encoding="utf-8",
+        )
+        doc_txt, latest_u = sunbeam_hook.extract_transcript_lines(str(tfile))
+        self.assertEqual(latest_u, "Fix auth bug")
+        self.assertIn("## [TOOL_RESULT]", doc_txt)
+        # Active context tokens come from exact latest message.usage (17,400), ignoring file size!
+        self.assertEqual(sunbeam_hook.estimate_context_tokens({"transcript_path": str(tfile)}), 17400)
+
+        # Redirects blocked so Authorization header never leaks cross-origin!
+        with self.assertRaises(Exception):
+            sunbeam_hook.call_sunbeam_fold(
+                base_url=f"http://127.0.0.1:{self.port}/redir",
+                document="a\nb",
+                query="q",
+                effort="high",
+                budget=0.2,
+                session_id="s",
+                timeout_s=2.0,
+                api_key="secret-token",
+            )
+
+        # _probe_server works even if user saved URL ending in /v1/fold or /v1/spotlight!
+        h, _, err = sunbeam_cli._probe_server(f"http://127.0.0.1:{self.port}/v1/spotlight")
+        self.assertIsNotNone(h)
+        self.assertEqual(err, "")
 
         # no_hits abstention
         _MockSunbeamHandler.mode = "no_hits"

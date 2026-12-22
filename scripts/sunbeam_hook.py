@@ -4,17 +4,17 @@ Sunbeam Context-Folding Hooks for Claude Code (zero external dependencies — pu
 
 Highest-ROI lifecycle hooks (all configurable via `/sunbeam:config` or `SUNBEAM_*` env vars):
   1. `UserPromptSubmit` (`prompt`)
-     Captures the latest user intent per `session_id` (mode 0600 in temp dir).
+     Captures the latest user intent per `session_id` in a per-user 0700 state directory.
   2. `PostToolUse` (`post-tool` on `Bash|Read|Grep`)
      Context-aware & adaptive folding via `POST /v1/fold`:
-       - Respects `min_context_tokens` (optionally stays raw in fresh sessions).
-       - Automatically tightens budget & min_lines once `transcript_path` exceeds `high_context_tokens`.
-       - Preserves exact Claude Code `tool_response` shape (`updatedToolOutput`) & upstream prompt cache!
-       - Bypasses explicit narrow `Read(offset, limit)` zoom-ins so Claude can inspect omitted hunks.
+       - Measures active context tokens from `transcript_path` (latest assistant `message.usage`,
+         falling back to file size only if absent — accurate across `/compact` & base64 images!).
+       - Tightens budget & min_lines automatically once context crosses `high_context_tokens`.
+       - Folds `Bash` `stdout` and `stderr` independently, preserves `Read`/`Grep` schemas,
+         bypasses explicit `Read(offset, limit)` zoom-ins, and preserves 100% prompt-cache hits.
   3. `PreCompact` (`pre-compact`) + `SessionStart[compact]` (`post-compact`)
-     Sunbeam Compaction Anchor: right before `/compact` or auto-compact, extracts high-signal
-     evidence lines from `transcript_path` via Sunbeam `/v1/fold` and re-injects them verbatim
-     right after compaction so Claude never loses exact file paths, symbols, line numbers, or errors!
+     Sunbeam Compaction Anchor: tail-reads the transcript right before compaction, folds verbatim
+     high-signal evidence lines via Sunbeam `/v1/fold`, and re-injects them right after compaction.
   4. `SessionEnd` (`session-end`)
      Cleans up per-session temporary state files cleanly.
 """
@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import sys
 import tempfile
 import time
@@ -31,11 +32,28 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from sunbeam_config import load_effective_config
+from sunbeam_config import load_effective_config, normalize_base_url
 
-STATE_DIR = Path(tempfile.gettempdir()) / "sunbeam-claude-plugin"
 CACHE_DIR = Path.home() / ".cache" / "sunbeam-claude-plugin"
+STATE_DIR = CACHE_DIR / "state"
 STATS_FILE = CACHE_DIR / "stats.jsonl"
+
+MAX_FOLD_RESP_BYTES = 4 * 1024 * 1024
+MAX_TRANSCRIPT_TAIL_BYTES = 4 * 1024 * 1024
+MAX_USAGE_TAIL_BYTES = 256 * 1024
+ANCHOR_TTL_SECS = 900  # 15 minutes
+STATS_MAX_LINES = 2500
+STATS_KEEP_LINES = 2000
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Prevents cross-origin 3xx redirects from leaking Authorization / x-session-id headers."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"Redirect blocked ({msg})", headers, fp)
+
+
+_HTTP_OPENER = urllib.request.build_opener(_NoRedirectHandler())
 
 
 def _debug(cfg: dict[str, Any], msg: str) -> None:
@@ -47,6 +65,25 @@ def _session_hash(session_id: str) -> str:
     return hashlib.sha256((session_id or "default").encode("utf-8", errors="ignore")).hexdigest()[:24]
 
 
+def _ensure_secure_dir(path: Path) -> bool:
+    """Ensures `path` is a real directory owned by the current user with `0700` permissions."""
+    try:
+        path.mkdir(parents=True, exist_ok=True, mode=0o700)
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return False
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            return False
+        if (st.st_mode & 0o077) != 0:
+            os.chmod(path, 0o700)
+            st = os.lstat(path)
+            if (st.st_mode & 0o077) != 0:
+                return False
+        return True
+    except OSError:
+        return False
+
+
 def _session_state_path(session_id: str) -> Path:
     return STATE_DIR / f"session_{_session_hash(session_id)}.json"
 
@@ -55,65 +92,153 @@ def _compact_anchor_path(session_id: str) -> Path:
     return STATE_DIR / f"compact_{_session_hash(session_id)}.txt"
 
 
-def _write_secure(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _write_secure(path: Path, text: str) -> bool:
+    if not _ensure_secure_dir(path.parent):
+        return False
+    tmp: Path | None = None
     try:
-        os.chmod(path.parent, 0o700)
-    except OSError:
-        pass
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
+        fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-")
+        tmp = Path(tmp_name)
+        os.chmod(tmp, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
-    except Exception:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
-        raise
-    os.replace(tmp, path)
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return False
+
+
+def _read_secure(path: Path, max_age_s: float | None = None) -> str | None:
+    if not _ensure_secure_dir(path.parent):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            return None
+        if max_age_s is not None and (time.time() - st.st_mtime) > max_age_s:
+            return None
+        with os.fdopen(fd, "r", encoding="utf-8", errors="ignore") as f:
+            fd = -1
+            return f.read()
+    except (OSError, UnicodeDecodeError):
+        return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def _save_session_prompt(session_id: str, prompt: str) -> None:
-    if not prompt or not prompt.strip():
+    if not prompt or not prompt.strip() or not session_id:
         return
     payload = {"prompt": prompt.strip()[:2000], "ts": time.time()}
     _write_secure(_session_state_path(session_id), json.dumps(payload))
 
 
 def _load_session_prompt(session_id: str) -> str:
-    p = _session_state_path(session_id)
-    if not p.is_file():
+    if not session_id:
+        return ""
+    raw = _read_secure(_session_state_path(session_id))
+    if not raw:
         return ""
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-        return str(data.get("prompt") or "").strip()
+        data = json.loads(raw)
+        return str(data.get("prompt") or "").strip() if isinstance(data, dict) else ""
     except Exception:
         return ""
 
 
 def _record_stat(rec: dict[str, Any]) -> None:
     try:
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        with STATS_FILE.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(rec) + "\n")
-    except Exception:
+        if not _ensure_secure_dir(CACHE_DIR):
+            return
+        fd = os.open(str(STATS_FILE), os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            os.write(fd, (json.dumps(rec) + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+        # Lightweight rotation so stats.jsonl stays bounded
+        try:
+            if STATS_FILE.stat().st_size > 400_000:
+                lines = STATS_FILE.read_text(encoding="utf-8", errors="ignore").splitlines()
+                if len(lines) > STATS_MAX_LINES:
+                    _write_secure(STATS_FILE, "\n".join(lines[-STATS_KEEP_LINES:]) + "\n")
+        except OSError:
+            pass
+    except OSError:
         pass
+
+
+def _tail_lines(path: Path, max_bytes: int) -> list[str]:
+    """Reads up to the last `max_bytes` of a file in binary mode without loading giant transcripts."""
+    try:
+        sz = path.stat().st_size
+        with path.open("rb") as f:
+            if sz > max_bytes:
+                f.seek(sz - max_bytes)
+                raw = f.read(max_bytes)
+                nl = raw.find(b"\n")
+                if nl != -1:
+                    raw = raw[nl + 1 :]
+            else:
+                raw = f.read()
+        return raw.decode("utf-8", errors="ignore").splitlines()
+    except OSError:
+        return []
 
 
 def estimate_context_tokens(event: dict[str, Any]) -> int:
     """
-    Fast (<0.1ms) approximation of active session context tokens from `transcript_path`
-    JSONL size (`~4.5` bytes per effective conversation token after JSON wrapper overhead).
-    Returns `0` if `transcript_path` is absent or unreadable.
+    Accurate active-context token count from `transcript_path`:
+      1. Tail-scans the last 256 KB for the most recent assistant entry containing `message.usage`
+         and sums `input_tokens + cache_creation_input_tokens + cache_read_input_tokens + output_tokens`.
+         This stays exact across `/compact` (append-only JSONL) and base64 image screenshots!
+      2. Falls back to `file_size / 4.5` only when no `usage` entry exists yet.
     """
     tp = event.get("transcript_path")
     if not isinstance(tp, str) or not tp.strip():
         return 0
+    p = Path(tp)
+    if not p.is_file():
+        return 0
+
+    for ln in reversed(_tail_lines(p, MAX_USAGE_TAIL_BYTES)):
+        if '"usage"' not in ln:
+            continue
+        try:
+            obj = json.loads(ln)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        msg = obj.get("message") if isinstance(obj.get("message"), dict) else obj
+        usage = msg.get("usage")
+        if isinstance(usage, dict):
+            tot = (
+                int(usage.get("input_tokens") or 0)
+                + int(usage.get("cache_creation_input_tokens") or 0)
+                + int(usage.get("cache_read_input_tokens") or 0)
+                + int(usage.get("output_tokens") or 0)
+            )
+            if tot > 0:
+                return tot
+
     try:
-        sz = os.path.getsize(tp)
-        return max(0, int(sz / 4.5))
+        return max(0, int(p.stat().st_size / 4.5))
     except OSError:
         return 0
 
@@ -149,65 +274,6 @@ def build_query(tool_name: str, tool_input: dict[str, Any], user_prompt: str) ->
     return "\n".join(parts).strip() or "Find all relevant lines."
 
 
-def extract_tool_text(tool_name: str, tool_response: Any) -> tuple[str | None, str]:
-    """Extracts `(text, shape_kind)` while preserving Claude Code's native `tool_response` schema."""
-    if isinstance(tool_response, str):
-        return tool_response, "str"
-    if not isinstance(tool_response, dict):
-        return None, "unsupported"
-
-    if tool_name == "Bash":
-        stdout = tool_response.get("stdout")
-        if isinstance(stdout, str) and stdout.strip():
-            return stdout, "bash_stdout"
-        stderr = tool_response.get("stderr")
-        if isinstance(stderr, str) and stderr.strip():
-            return stderr, "bash_stderr"
-        content = tool_response.get("content")
-        if isinstance(content, str) and content.strip():
-            return content, "dict_content"
-        return None, "unsupported"
-
-    if tool_name == "Read":
-        file_obj = tool_response.get("file")
-        if isinstance(file_obj, dict) and isinstance(file_obj.get("content"), str):
-            return file_obj["content"], "read_file_content"
-        content = tool_response.get("content")
-        if isinstance(content, str):
-            return content, "dict_content"
-        return None, "unsupported"
-
-    if tool_name == "Grep":
-        content = tool_response.get("content")
-        if isinstance(content, str) and content.strip():
-            return content, "dict_content"
-        return None, "unsupported"
-
-    content = tool_response.get("content")
-    if isinstance(content, str):
-        return content, "dict_content"
-    return None, "unsupported"
-
-
-def rebuild_tool_response(tool_response: Any, shape_kind: str, new_text: str) -> Any:
-    if shape_kind == "str":
-        return new_text
-    if not isinstance(tool_response, dict):
-        return new_text
-    updated = dict(tool_response)
-    if shape_kind == "bash_stdout":
-        updated["stdout"] = new_text
-    elif shape_kind == "bash_stderr":
-        updated["stderr"] = new_text
-    elif shape_kind == "read_file_content":
-        file_copy = dict(updated["file"])
-        file_copy["content"] = new_text
-        updated["file"] = file_copy
-    elif shape_kind == "dict_content":
-        updated["content"] = new_text
-    return updated
-
-
 def call_sunbeam_fold(
     base_url: str,
     document: str,
@@ -218,9 +284,8 @@ def call_sunbeam_fold(
     timeout_s: float,
     api_key: str = "",
 ) -> dict[str, Any]:
-    url = base_url.rstrip("/")
-    if not url.endswith("/v1/fold") and not url.endswith("/v1/spotlight"):
-        url = f"{url}/v1/fold"
+    root = normalize_base_url(base_url)
+    url = f"{root}/v1/fold"
     payload = {
         "document": document,
         "query": query,
@@ -244,163 +309,139 @@ def call_sunbeam_fold(
         headers=headers,
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    with _HTTP_OPENER.open(req, timeout=timeout_s) as resp:
+        raw = resp.read(MAX_FOLD_RESP_BYTES + 1)
+        if len(raw) > MAX_FOLD_RESP_BYTES:
+            raise ValueError("Sunbeam response exceeded 4 MiB safety cap")
+        return json.loads(raw.decode("utf-8"))
 
 
 def extract_transcript_lines(transcript_path: str, max_chars: int = 120_000) -> tuple[str, str]:
     """
-    Reads a Claude Code JSONL transcript and builds a clean, compact plain-text document
-    of user goals, assistant decisions, and tool outputs (skipping thinking blocks & binary/base64),
-    plus the latest user prompt as fallback query.
+    Tail-reads the last 4 MB of a Claude Code JSONL transcript, extracts user goals,
+    assistant decisions, and tool results (skipping `isMeta`, `thinking`, and `image` blocks),
+    and returns `(plain_text_doc, latest_real_user_prompt)`.
     """
     p = Path(transcript_path)
     if not p.is_file():
         return "", ""
 
-    blocks: list[str] = []
+    tail = _tail_lines(p, MAX_TRANSCRIPT_TAIL_BYTES)
+    selected: list[str] = []
+    total = 0
     latest_user = ""
-    try:
-        raw_lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
-    except OSError:
-        return "", ""
 
-    for ln in raw_lines:
+    for ln in reversed(tail):
         if not ln.strip():
             continue
         try:
             obj = json.loads(ln)
         except Exception:
             continue
+        if not isinstance(obj, dict) or obj.get("isMeta"):
+            continue
         msg = obj.get("message") if isinstance(obj.get("message"), dict) else obj
         role = str(msg.get("role") or obj.get("type") or "").lower()
         if role not in ("user", "assistant", "tool_result"):
             continue
+
         content = msg.get("content")
-        parts: list[str] = []
+        text_parts: list[str] = []
+        tool_parts: list[str] = []
+        has_tool_result = role == "tool_result"
+
         if isinstance(content, str):
-            parts.append(content)
+            text_parts.append(content)
         elif isinstance(content, list):
             for item in content:
                 if not isinstance(item, dict):
                     continue
                 itype = str(item.get("type") or "")
                 if itype == "text" and isinstance(item.get("text"), str):
-                    parts.append(item["text"])
+                    text_parts.append(item["text"])
                 elif itype == "tool_use":
                     tname = item.get("name", "tool")
                     targs = item.get("input")
                     if isinstance(targs, dict):
                         summary = ", ".join(f"{k}={str(v)[:120]}" for k, v in list(targs.items())[:4])
-                        parts.append(f"[Tool {tname}: {summary}]")
+                        tool_parts.append(f"[Tool {tname}: {summary}]")
                 elif itype == "tool_result":
+                    has_tool_result = True
                     tc = item.get("content")
                     if isinstance(tc, str):
-                        parts.append(tc[:6000])
+                        tool_parts.append(tc[:6000])
                     elif isinstance(tc, list):
                         for sub in tc:
                             if isinstance(sub, dict) and sub.get("type") == "text" and isinstance(sub.get("text"), str):
-                                parts.append(sub["text"][:6000])
-        joined = "\n".join(x for x in parts if x and x.strip()).strip()
-        if not joined:
-            continue
-        if role == "user" and not joined.startswith("[Tool "):
-            latest_user = joined[:1200]
-        header = f"## [{role.upper()}]"
-        blocks.append(f"{header}\n{joined[:8000]}")
+                                tool_parts.append(sub["text"][:6000])
 
-    # Keep the most recent tail up to `max_chars` so Sunbeam focuses on active session context
-    selected: list[str] = []
-    total = 0
-    for b in reversed(blocks):
-        if total + len(b) > max_chars and selected:
-            break
-        selected.append(b)
-        total += len(b)
+        clean_text = "\n".join(x for x in text_parts if x and x.strip()).strip()
+        clean_tools = "\n".join(x for x in tool_parts if x and x.strip()).strip()
+        combined = "\n".join(x for x in (clean_text, clean_tools) if x).strip()
+        if not combined:
+            continue
+
+        # Only capture true human user prompts (never tool_result wrappers or system reminders!)
+        if role == "user" and not has_tool_result and not latest_user and clean_text:
+            if not clean_text.startswith(("<system-reminder>", "<local-command-")):
+                latest_user = clean_text[:1200]
+
+        label = "TOOL_RESULT" if has_tool_result else role.upper()
+        block = f"## [{label}]\n{combined[:8000]}"
+        if total + len(block) > max_chars and selected:
+            if latest_user:
+                break
+            continue
+        selected.append(block)
+        total += len(block)
+
     selected.reverse()
     return "\n\n".join(selected), latest_user
 
 
-def handle_prompt(event: dict[str, Any]) -> None:
-    session_id = str(event.get("session_id") or "")
-    prompt = str(event.get("prompt") or "")
-    _save_session_prompt(session_id, prompt)
-
-
-def handle_post_tool(event: dict[str, Any]) -> dict[str, Any] | None:
-    cfg, _ = load_effective_config()
-    if not cfg.get("enabled", True):
-        return None
-
-    tool_name = str(event.get("tool_name") or "")
-    allowed_tools = cfg.get("tools") or []
-    if tool_name not in allowed_tools:
-        return None
-
-    tool_input = event.get("tool_input") if isinstance(event.get("tool_input"), dict) else {}
-    tool_response = event.get("tool_response")
-
-    # Context-aware gating & adaptive pressure via `transcript_path` (<0.1ms stat!)
-    ctx_tokens = estimate_context_tokens(event)
-    min_ctx = int(cfg.get("min_context_tokens", 0))
-    if min_ctx > 0 and ctx_tokens > 0 and ctx_tokens < min_ctx:
-        _debug(cfg, f"skip below min_context_tokens ({ctx_tokens} < {min_ctx})")
-        return None
-
-    high_ctx = int(cfg.get("high_context_tokens", 0))
-    pressure_mode = high_ctx > 0 and ctx_tokens >= high_ctx
-    min_lines = int(cfg["high_context_min_lines"] if pressure_mode else cfg["min_lines"])
-    budget = float(cfg["high_context_budget"] if pressure_mode else cfg["budget"])
-
-    # Respect explicit narrow Read(offset, limit) calls so Claude can always zoom into omitted hunks!
-    if tool_name == "Read":
-        req_limit = tool_input.get("limit")
-        if isinstance(req_limit, int) and 0 < req_limit <= min_lines:
-            _debug(cfg, f"skip explicit narrow Read(limit={req_limit})")
-            return None
-
-    raw_text, shape_kind = extract_tool_text(tool_name, tool_response)
-    if not raw_text or shape_kind == "unsupported":
-        return None
-
+def _fold_single_stream(
+    cfg: dict[str, Any],
+    tool_name: str,
+    raw_text: str,
+    query: str,
+    budget: float,
+    min_lines: int,
+    pressure_mode: bool,
+    session_id: str,
+) -> tuple[str, int] | None:
+    """Folds one text stream if >= `min_lines` and folding strictly shrinks it. Returns `(folded_text, n_kept)`."""
     lines = raw_text.splitlines()
     n_lines = len(lines)
     if n_lines < min_lines:
-        _debug(cfg, f"skip short {tool_name} ({n_lines} < {min_lines} lines)")
         return None
 
-    session_id = str(event.get("session_id") or "")
-    user_prompt = _load_session_prompt(session_id)
-    query = build_query(tool_name, tool_input, user_prompt)
-
-    base_url = str(cfg["url"])
     effort = str(cfg["effort"])
     timeout_s = max(1.0, float(cfg["timeout_ms"]) / 1000.0)
-    api_key = str(cfg.get("api_key") or "")
-
     try:
         res = call_sunbeam_fold(
-            base_url=base_url,
+            base_url=str(cfg["url"]),
             document=raw_text,
             query=query,
             effort=effort,
             budget=budget,
             session_id=session_id,
             timeout_s=timeout_s,
-            api_key=api_key,
+            api_key=str(cfg.get("api_key") or ""),
         )
     except Exception as exc:
         _debug(cfg, f"fail-open on Sunbeam error ({type(exc).__name__}: {exc})")
         return None
 
+    if not isinstance(res, dict):
+        return None
     folded = res.get("folded_document")
     if not isinstance(folded, str) or not folded:
         return None
 
-    n_kept = int(res.get("n_kept", 0))
+    n_kept = max(0, int(res.get("n_kept") or 0))
     tier = str(res.get("abstention_tier") or "hit")
-    lat_ms = float(res.get("latency_ms", 0.0))
-    comp_pct = round(100.0 * (1.0 - (n_kept / max(n_lines, 1))), 1)
+    lat_ms = max(0.0, float(res.get("latency_ms") or 0.0))
+    comp_pct = max(0.0, round(100.0 * (1.0 - (min(n_kept, n_lines) / max(n_lines, 1))), 1))
     pressure_tag = " · adaptive" if pressure_mode else ""
 
     if tier == "no_hits":
@@ -436,11 +477,116 @@ def handle_post_tool(event: dict[str, Any]) -> dict[str, Any] | None:
         "tier": tier,
         "effort": effort,
         "latency_ms": round(lat_ms, 1),
-        "tokens_in": int(res.get("tokens_in", 0)),
-        "cached_tokens": int(res.get("cached_tokens", 0)),
+        "tokens_in": int(res.get("tokens_in") or 0),
+        "cached_tokens": int(res.get("cached_tokens") or 0),
     })
+    return folded_text, len(folded_text.splitlines())
 
-    updated = rebuild_tool_response(tool_response, shape_kind, folded_text)
+
+def handle_prompt(event: dict[str, Any]) -> None:
+    session_id = str(event.get("session_id") or "")
+    prompt = str(event.get("prompt") or "")
+    _save_session_prompt(session_id, prompt)
+
+
+def handle_post_tool(event: dict[str, Any]) -> dict[str, Any] | None:
+    cfg, _ = load_effective_config()
+    if not cfg.get("enabled", True):
+        return None
+
+    tool_name = str(event.get("tool_name") or "")
+    allowed_tools = cfg.get("tools") or []
+    if not isinstance(allowed_tools, list) or tool_name not in allowed_tools:
+        return None
+
+    tool_input = event.get("tool_input") if isinstance(event.get("tool_input"), dict) else {}
+    tool_response = event.get("tool_response")
+
+    ctx_tokens = estimate_context_tokens(event)
+    min_ctx = int(cfg.get("min_context_tokens", 0))
+    if min_ctx > 0 and ctx_tokens < min_ctx:
+        _debug(cfg, f"skip below min_context_tokens ({ctx_tokens} < {min_ctx})")
+        return None
+
+    high_ctx = int(cfg.get("high_context_tokens", 0))
+    pressure_mode = high_ctx > 0 and ctx_tokens >= high_ctx
+    min_lines = int(cfg["high_context_min_lines"] if pressure_mode else cfg["min_lines"])
+    budget = float(cfg["high_context_budget"] if pressure_mode else cfg["budget"])
+
+    # Bypass explicit Read(offset, limit) zoom-ins so Claude can always inspect omitted ranges cleanly!
+    if tool_name == "Read":
+        req_limit = tool_input.get("limit")
+        req_offset = tool_input.get("offset")
+        is_int_limit = isinstance(req_limit, int) and not isinstance(req_limit, bool) and req_limit > 0
+        is_int_offset = isinstance(req_offset, int) and not isinstance(req_offset, bool) and req_offset > 0
+        if (is_int_offset and (not is_int_limit or req_limit <= 300)) or (is_int_limit and req_limit <= max(min_lines, 150)):
+            _debug(cfg, f"skip explicit Read zoom-in (offset={req_offset}, limit={req_limit})")
+            return None
+
+    session_id = str(event.get("session_id") or "")
+    user_prompt = _load_session_prompt(session_id)
+    query = build_query(tool_name, tool_input, user_prompt)
+
+    # String tool_response
+    if isinstance(tool_response, str):
+        r = _fold_single_stream(cfg, tool_name, tool_response, query, budget, min_lines, pressure_mode, session_id)
+        if r is None:
+            return None
+        return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "updatedToolOutput": r[0]}}
+
+    if not isinstance(tool_response, dict):
+        return None
+
+    updated = dict(tool_response)
+    changed = False
+
+    if tool_name == "Bash":
+        # Fold stdout AND stderr independently so a 1-line stdout never masks a 200-line stderr!
+        for field in ("stdout", "stderr"):
+            val = updated.get(field)
+            if isinstance(val, str) and val.strip():
+                r = _fold_single_stream(cfg, tool_name, val, query, budget, min_lines, pressure_mode, session_id)
+                if r is not None:
+                    updated[field] = r[0]
+                    changed = True
+        if not changed and isinstance(updated.get("content"), str):
+            r = _fold_single_stream(cfg, tool_name, updated["content"], query, budget, min_lines, pressure_mode, session_id)
+            if r is not None:
+                updated["content"] = r[0]
+                changed = True
+
+    elif tool_name == "Read":
+        rtype = updated.get("type")
+        if rtype not in (None, "text"):
+            return None
+        file_obj = updated.get("file")
+        if isinstance(file_obj, dict) and isinstance(file_obj.get("content"), str):
+            r = _fold_single_stream(cfg, tool_name, file_obj["content"], query, budget, min_lines, pressure_mode, session_id)
+            if r is not None:
+                fcopy = dict(file_obj)
+                fcopy["content"] = r[0]
+                if isinstance(fcopy.get("numLines"), int):
+                    fcopy["numLines"] = r[1]
+                updated["file"] = fcopy
+                changed = True
+        elif isinstance(updated.get("content"), str):
+            r = _fold_single_stream(cfg, tool_name, updated["content"], query, budget, min_lines, pressure_mode, session_id)
+            if r is not None:
+                updated["content"] = r[0]
+                changed = True
+
+    elif tool_name == "Grep":
+        mode = updated.get("mode")
+        if mode not in (None, "content"):
+            return None
+        if isinstance(updated.get("content"), str):
+            r = _fold_single_stream(cfg, tool_name, updated["content"], query, budget, min_lines, pressure_mode, session_id)
+            if r is not None:
+                updated["content"] = r[0]
+                changed = True
+
+    if not changed:
+        return None
     return {
         "hookSpecificOutput": {
             "hookEventName": "PostToolUse",
@@ -454,12 +600,20 @@ def handle_pre_compact(event: dict[str, Any]) -> None:
     cfg, _ = load_effective_config()
     if not cfg.get("enabled", True) or not cfg.get("compact_anchor", True):
         return
+    session_id = str(event.get("session_id") or "")
+    if not session_id:
+        return
+    # Always remove any stale prior anchor before computing a fresh one
+    try:
+        _compact_anchor_path(session_id).unlink(missing_ok=True)
+    except OSError:
+        pass
+
     tp = event.get("transcript_path")
     if not isinstance(tp, str) or not tp.strip():
         return
-    session_id = str(event.get("session_id") or "")
     doc, latest_user = extract_transcript_lines(tp)
-    if not doc or len(doc.splitlines()) < 40:
+    if not doc or (len(doc.splitlines()) < 20 and len(doc) < 3000):
         return
 
     user_prompt = _load_session_prompt(session_id) or latest_user
@@ -470,7 +624,7 @@ def handle_pre_compact(event: dict[str, Any]) -> None:
     )
     query = "\n".join(q_parts)
 
-    timeout_s = max(5.0, float(cfg.get("timeout_ms", 12000)) / 1000.0)
+    timeout_s = max(5.0, min(18.0, float(cfg.get("timeout_ms", 12000)) / 1000.0))
     try:
         res = call_sunbeam_fold(
             base_url=str(cfg["url"]),
@@ -486,36 +640,39 @@ def handle_pre_compact(event: dict[str, Any]) -> None:
         _debug(cfg, f"pre-compact fail-open ({type(exc).__name__}: {exc})")
         return
 
+    if not isinstance(res, dict):
+        return
     folded = res.get("folded_document")
     if not isinstance(folded, str) or not folded.strip():
         return
     max_chars = int(cfg.get("compact_max_chars", 14000))
     if len(folded) > max_chars:
-        folded = folded[:max_chars] + "\n... [anchor truncated to compact_max_chars] ..."
+        cut = folded.rfind("\n", 0, max_chars)
+        folded = folded[: cut if cut > max_chars // 2 else max_chars] + "\n... [anchor truncated to compact_max_chars] ..."
 
-    n_lines = int(res.get("n_lines", len(doc.splitlines())))
-    n_kept = int(res.get("n_kept", len(folded.splitlines())))
-    lat_ms = float(res.get("latency_ms", 0.0))
+    n_lines = max(1, int(res.get("n_lines") or len(doc.splitlines())))
+    n_kept = max(0, int(res.get("n_kept") or len(folded.splitlines())))
+    lat_ms = max(0.0, float(res.get("latency_ms") or 0.0))
     anchor_text = (
         f"[Sunbeam Compaction Anchor · preserved {n_kept}/{n_lines} verbatim evidence lines · {lat_ms:.0f}ms]\n"
         f"{folded}\n"
         f"[/Sunbeam Compaction Anchor]\n"
     )
-    _write_secure(_compact_anchor_path(session_id), anchor_text)
-    _record_stat({
-        "ts": round(time.time(), 1),
-        "event": "pre_compact",
-        "tool": "Compaction",
-        "n_lines": n_lines,
-        "n_kept": n_kept,
-        "compression_pct": round(100.0 * (1.0 - (n_kept / max(n_lines, 1))), 1),
-        "est_tokens_saved": 0,
-        "tier": str(res.get("abstention_tier") or "hit"),
-        "effort": str(cfg["effort"]),
-        "latency_ms": round(lat_ms, 1),
-        "tokens_in": int(res.get("tokens_in", 0)),
-        "cached_tokens": int(res.get("cached_tokens", 0)),
-    })
+    if _write_secure(_compact_anchor_path(session_id), anchor_text):
+        _record_stat({
+            "ts": round(time.time(), 1),
+            "event": "pre_compact",
+            "tool": "Compaction",
+            "n_lines": n_lines,
+            "n_kept": n_kept,
+            "compression_pct": max(0.0, round(100.0 * (1.0 - (min(n_kept, n_lines) / n_lines)), 1)),
+            "est_tokens_saved": 0,
+            "tier": str(res.get("abstention_tier") or "hit"),
+            "effort": str(cfg["effort"]),
+            "latency_ms": round(lat_ms, 1),
+            "tokens_in": int(res.get("tokens_in") or 0),
+            "cached_tokens": int(res.get("cached_tokens") or 0),
+        })
 
 
 def handle_post_compact(event: dict[str, Any]) -> str | None:
@@ -524,58 +681,54 @@ def handle_post_compact(event: dict[str, Any]) -> str | None:
     if not cfg.get("enabled", True) or not cfg.get("compact_anchor", True):
         return None
     session_id = str(event.get("session_id") or "")
+    if not session_id:
+        return None
     p = _compact_anchor_path(session_id)
-    if not p.is_file():
-        return None
+    text = _read_secure(p, max_age_s=ANCHOR_TTL_SECS)
     try:
-        text = p.read_text(encoding="utf-8")
-    except OSError:
-        return None
-    try:
-        p.unlink()
+        p.unlink(missing_ok=True)
     except OSError:
         pass
-    return text if text.strip() else None
+    return text if (text and text.strip()) else None
 
 
 def handle_session_end(event: dict[str, Any]) -> None:
     session_id = str(event.get("session_id") or "")
+    if not session_id:
+        return
     for p in (_session_state_path(session_id), _compact_anchor_path(session_id)):
         try:
-            if p.is_file():
-                p.unlink()
+            p.unlink(missing_ok=True)
         except OSError:
             pass
 
 
 def main() -> int:
-    mode = sys.argv[1] if len(sys.argv) > 1 else "post-tool"
-    raw = sys.stdin.read()
-    if not raw.strip():
-        return 0
     try:
+        mode = sys.argv[1] if len(sys.argv) > 1 else "post-tool"
+        raw = sys.stdin.read()
+        if not raw.strip():
+            return 0
         event = json.loads(raw)
-    except Exception:
-        return 0
+        if not isinstance(event, dict):
+            return 0
 
-    if mode == "prompt":
-        handle_prompt(event)
-        return 0
-    if mode == "post-tool":
-        out = handle_post_tool(event)
-        if out is not None:
-            sys.stdout.write(json.dumps(out))
-        return 0
-    if mode == "pre-compact":
-        handle_pre_compact(event)
-        return 0
-    if mode == "post-compact":
-        anchor = handle_post_compact(event)
-        if anchor:
-            sys.stdout.write(anchor)
-        return 0
-    if mode == "session-end":
-        handle_session_end(event)
+        if mode == "prompt":
+            handle_prompt(event)
+        elif mode == "post-tool":
+            out = handle_post_tool(event)
+            if out is not None:
+                sys.stdout.write(json.dumps(out))
+        elif mode == "pre-compact":
+            handle_pre_compact(event)
+        elif mode == "post-compact":
+            anchor = handle_post_compact(event)
+            if anchor:
+                sys.stdout.write(anchor)
+        elif mode == "session-end":
+            handle_session_end(event)
+    except Exception:
+        # Strict fail-open guarantee: hooks must NEVER break a Claude Code turn
         return 0
     return 0
 
