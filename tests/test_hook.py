@@ -109,6 +109,16 @@ class _MockSunbeamHandler(http.server.BaseHTTPRequestHandler):
                 "latency_ms": 18.2,
                 "tokens_in": 900,
                 "cached_tokens": 0,
+                "scores": [
+                    {
+                        "line": i,
+                        "score": -2.0 + (0.5 if i in (25, 75, 110) else 0.0),
+                        "evidence_prob": 0.09 if i in (25, 75, 110) else 0.01,
+                        "dependency_prob": 0.10 if i in (0, 1, 25) else 0.01,
+                        "kept": False,
+                    }
+                    for i in range(len(doc_lines))
+                ],
                 "folded_document": "[Sunbeam: 0 relevant lines]",
             }
         else:
@@ -364,7 +374,8 @@ class TestSunbeamPluginV2(unittest.TestCase):
         self.assertIsNotNone(h)
         self.assertEqual(err, "")
 
-        # no_hits abstention
+        # no_hits abstention: Grep and general Bash commands keep strict 0/N abstention,
+        # while explicit file views (`Bash(cat CMakeLists.txt)` and `Read`) return a compact preview!
         _MockSunbeamHandler.mode = "no_hits"
         nh = sunbeam_hook.handle_post_tool({
             "session_id": sid,
@@ -374,6 +385,48 @@ class TestSunbeamPluginV2(unittest.TestCase):
         })
         self.assertIsNotNone(nh)
         self.assertIn("0/150 relevant lines", nh["hookSpecificOutput"]["updatedToolOutput"]["content"])
+
+        nh_piped = sunbeam_hook.handle_post_tool({
+            "session_id": sid,
+            "tool_name": "Bash",
+            "tool_input": {"command": "cat CMakeLists.txt | grep MISSING"},
+            "tool_response": {"stdout": doc, "stderr": ""},
+        })
+        self.assertIsNotNone(nh_piped)
+        self.assertIn("0/150 relevant lines", nh_piped["hookSpecificOutput"]["updatedToolOutput"]["stdout"])
+
+        cmake_doc = "\n".join(
+            [
+                "cmake_minimum_required(VERSION 3.24)",
+                "project(demo_app LANGUAGES CXX)",
+                *[f"set(OPT_{i} ON)" for i in range(2, 150)],
+            ]
+        )
+        nh_cat = sunbeam_hook.handle_post_tool({
+            "session_id": sid,
+            "tool_name": "Bash",
+            "tool_input": {"command": "cat CMakeLists.txt"},
+            "tool_response": {"stdout": cmake_doc, "stderr": ""},
+        })
+        self.assertIsNotNone(nh_cat)
+        cat_out = nh_cat["hookSpecificOutput"]["updatedToolOutput"]["stdout"]
+        self.assertIn("preview", cat_out)
+        self.assertNotIn("0/150 relevant lines", cat_out)
+        self.assertIn("cmake_minimum_required(VERSION 3.24)", cat_out)
+        self.assertIn("set(OPT_75 ON)", cat_out)
+        self.assertIn("build targets", _MockSunbeamHandler.last_payload["query"])
+
+        nh_read = sunbeam_hook.handle_post_tool({
+            "session_id": sid,
+            "tool_name": "Read",
+            "tool_input": {"file_path": "/repo/CMakeLists.txt"},
+            "tool_response": {"type": "text", "file": {"filePath": "/repo/CMakeLists.txt", "content": cmake_doc}},
+        })
+        self.assertIsNotNone(nh_read)
+        read_out = nh_read["hookSpecificOutput"]["updatedToolOutput"]["file"]["content"]
+        self.assertIn("preview", read_out)
+        self.assertNotIn("0/150 relevant lines", read_out)
+        self.assertIn("set(OPT_25 ON)", read_out)
 
         # Fail-open on unreachable endpoint
         os.environ["SUNBEAM_URL"] = "http://127.0.0.1:1"

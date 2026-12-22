@@ -23,6 +23,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+import shlex
 import stat
 import sys
 import tempfile
@@ -263,6 +265,107 @@ def estimate_context_tokens(event: dict[str, Any]) -> int:
         return 0
 
 
+_FILE_VIEW_CMDS = frozenset({"cat", "nl", "bat", "batcat", "head", "tail", "less", "more"})
+_SHELL_META_RE = re.compile(r"[|;&><`]|(?:\$\()")
+
+
+def _is_bash_file_view(cmd: str) -> bool:
+    """Returns True when a Bash command is simply viewing a file (e.g. `cat CMakeLists.txt`)."""
+    s = (cmd or "").strip()
+    if not s or _SHELL_META_RE.search(s):
+        return False
+    try:
+        toks = shlex.split(s)
+    except ValueError:
+        toks = s.split()
+    if len(toks) < 2:
+        return False
+    exe = os.path.basename(toks[0])
+    if exe in _FILE_VIEW_CMDS:
+        return True
+    if exe == "sed" and any(t == "-n" or (t.startswith("-") and "n" in t[1:] and not t.startswith("--")) for t in toks[1:]):
+        return True
+    return False
+
+
+def _render_low_conf_preview(lines: list[str], res: dict[str, Any], budget: float) -> tuple[str, int]:
+    """
+    Renders a compact structural preview when Sunbeam returns `no_hits` on an explicit file view
+    (`Read` or `Bash(cat ...)`), preventing wasted retry turns while still compressing ~85%+.
+    """
+    n_lines = len(lines)
+    k = max(12, min(45, int(round(n_lines * min(max(budget, 0.08), 0.15)))))
+    if k >= n_lines:
+        return "\n".join(lines), n_lines
+
+    kept: set[int] = set(range(min(4, n_lines)))
+    kept.update(range(max(0, n_lines - 3), n_lines))
+
+    raw_scores = res.get("scores")
+    ranked: list[int] = []
+    if isinstance(raw_scores, list) and raw_scores:
+        scored_rows: list[tuple[float, float, int]] = []
+        for entry in raw_scores:
+            if not isinstance(entry, dict):
+                continue
+            ln = entry.get("line")
+            if not isinstance(ln, int) or not (0 <= ln < n_lines):
+                continue
+            ev = float(entry.get("evidence_prob") or 0.0)
+            dep = float(entry.get("dependency_prob") or 0.0)
+            sc = float(entry.get("score") or -10.0)
+            scored_rows.append((max(ev, dep), sc, ln))
+        scored_rows.sort(key=lambda r: (-r[0], -r[1], r[2]))
+        ranked = [r[2] for r in scored_rows]
+
+    if not ranked:
+        ev_probs = res.get("evidence_probs")
+        dep_probs = res.get("dependency_probs")
+        if isinstance(ev_probs, list) and len(ev_probs) == n_lines:
+            scored_rows = [
+                (
+                    max(
+                        float(ev_probs[i] or 0.0),
+                        float(dep_probs[i] or 0.0) if isinstance(dep_probs, list) and i < len(dep_probs) else 0.0,
+                    ),
+                    0.0,
+                    i,
+                )
+                for i in range(n_lines)
+            ]
+            scored_rows.sort(key=lambda r: (-r[0], r[2]))
+            ranked = [r[2] for r in scored_rows]
+
+    if ranked:
+        for ln in ranked:
+            if len(kept) >= k:
+                break
+            if lines[ln].strip():
+                kept.add(ln)
+    else:
+        # Evenly spaced fallback if server omitted per-line scores
+        rem = max(1, k - len(kept))
+        step = max(1, n_lines // (rem + 1))
+        for idx in range(step, n_lines, step):
+            if len(kept) >= k:
+                break
+            kept.add(idx)
+
+    sorted_kept = sorted(kept)
+    out: list[str] = []
+    prev = -1
+    for ln in sorted_kept:
+        gap = ln - prev - 1
+        if gap > 0:
+            out.append(f"... [{gap} lines omitted] ...")
+        out.append(lines[ln])
+        prev = ln
+    tail_gap = n_lines - 1 - prev
+    if tail_gap > 0:
+        out.append(f"... [{tail_gap} lines omitted] ...")
+    return "\n".join(out), len(sorted_kept)
+
+
 def build_query(tool_name: str, tool_input: dict[str, Any], user_prompt: str) -> str:
     parts: list[str] = []
     if user_prompt:
@@ -274,14 +377,16 @@ def build_query(tool_name: str, tool_input: dict[str, Any], user_prompt: str) ->
             parts.append(f"Command purpose: {desc[:300]}")
         if cmd:
             parts.append(f"Command: {cmd[:400]}")
-        if not parts:
+        if _is_bash_file_view(cmd):
+            parts.append("Find the core definitions, build targets, configuration, entrypoints, and logic in this file.")
+        elif not parts:
             parts.append("Find errors, failures, warnings, stack traces, and key results in this command output.")
     elif tool_name == "Read":
         fp = str(tool_input.get("file_path") or "").strip()
         if fp:
             parts.append(f"File: {fp}")
-        if not user_prompt:
-            parts.append("Find the core definitions, entrypoints, and logic in this file.")
+        if not user_prompt or len(user_prompt.strip()) < 40:
+            parts.append("Find the core definitions, build targets, configuration, entrypoints, and logic in this file.")
     elif tool_name == "Grep":
         pat = str(tool_input.get("pattern") or "").strip()
         path = str(tool_input.get("path") or "").strip()
@@ -424,6 +529,7 @@ def _fold_single_stream(
     min_lines: int,
     pressure_mode: bool,
     session_id: str,
+    allow_empty_abstention: bool = True,
 ) -> tuple[str, int] | None:
     """Folds one text stream if >= `min_lines` and folding strictly shrinks it. Returns `(folded_text, n_kept)`."""
     lines = raw_text.splitlines()
@@ -457,8 +563,15 @@ def _fold_single_stream(
     n_kept = max(0, int(res.get("n_kept") or 0))
     tier = str(res.get("abstention_tier") or "hit")
     lat_ms = max(0.0, float(res.get("latency_ms") or 0.0))
-    comp_pct = max(0.0, round(100.0 * (1.0 - (min(n_kept, n_lines) / max(n_lines, 1))), 1))
     pressure_tag = " · adaptive" if pressure_mode else ""
+
+    if (tier == "no_hits" or n_kept == 0) and not allow_empty_abstention:
+        # Explicit file read (`Read` or `Bash(cat ...)`): return compact top-scored preview
+        # instead of wiping all lines to 0/N (which triggers wasted retry turns!).
+        folded, n_kept = _render_low_conf_preview(lines, res, budget)
+        tier = "preview"
+
+    comp_pct = max(0.0, round(100.0 * (1.0 - (min(n_kept, n_lines) / max(n_lines, 1))), 1))
 
     if tier == "no_hits":
         hint = (
@@ -468,7 +581,7 @@ def _fold_single_stream(
         )
         folded_text = f"[Sunbeam · {tool_name} · 0/{n_lines} relevant lines · {effort} · {lat_ms:.0f}ms · {hint}]"
     else:
-        zoom_hint = " · Read(offset,limit) to zoom" if tool_name == "Read" else ""
+        zoom_hint = " · Read(offset,limit) to zoom" if (tool_name == "Read" or not allow_empty_abstention) else ""
         tier_tag = f" · {tier}" if tier != "hit" else ""
         banner = (
             f"[Sunbeam · {tool_name} · {n_kept}/{n_lines} lines (-{comp_pct:.1f}%)"
@@ -542,10 +655,17 @@ def handle_post_tool(event: dict[str, Any]) -> dict[str, Any] | None:
     session_id = str(event.get("session_id") or "")
     user_prompt = _load_session_prompt(session_id)
     query = build_query(tool_name, tool_input, user_prompt)
+    is_file_view = tool_name == "Read" or (
+        tool_name == "Bash" and _is_bash_file_view(str(tool_input.get("command") or ""))
+    )
+    allow_empty_abstention = not is_file_view
 
     # String tool_response
     if isinstance(tool_response, str):
-        r = _fold_single_stream(cfg, tool_name, tool_response, query, budget, min_lines, pressure_mode, session_id)
+        r = _fold_single_stream(
+            cfg, tool_name, tool_response, query, budget, min_lines, pressure_mode, session_id,
+            allow_empty_abstention=allow_empty_abstention,
+        )
         if r is None:
             return None
         return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "updatedToolOutput": r[0]}}
@@ -561,12 +681,18 @@ def handle_post_tool(event: dict[str, Any]) -> dict[str, Any] | None:
         for field in ("stdout", "stderr"):
             val = updated.get(field)
             if isinstance(val, str) and val.strip():
-                r = _fold_single_stream(cfg, tool_name, val, query, budget, min_lines, pressure_mode, session_id)
+                r = _fold_single_stream(
+                    cfg, tool_name, val, query, budget, min_lines, pressure_mode, session_id,
+                    allow_empty_abstention=(True if field == "stderr" else allow_empty_abstention),
+                )
                 if r is not None:
                     updated[field] = r[0]
                     changed = True
         if not changed and isinstance(updated.get("content"), str):
-            r = _fold_single_stream(cfg, tool_name, updated["content"], query, budget, min_lines, pressure_mode, session_id)
+            r = _fold_single_stream(
+                cfg, tool_name, updated["content"], query, budget, min_lines, pressure_mode, session_id,
+                allow_empty_abstention=allow_empty_abstention,
+            )
             if r is not None:
                 updated["content"] = r[0]
                 changed = True
@@ -577,7 +703,10 @@ def handle_post_tool(event: dict[str, Any]) -> dict[str, Any] | None:
             return None
         file_obj = updated.get("file")
         if isinstance(file_obj, dict) and isinstance(file_obj.get("content"), str):
-            r = _fold_single_stream(cfg, tool_name, file_obj["content"], query, budget, min_lines, pressure_mode, session_id)
+            r = _fold_single_stream(
+                cfg, tool_name, file_obj["content"], query, budget, min_lines, pressure_mode, session_id,
+                allow_empty_abstention=False,
+            )
             if r is not None:
                 fcopy = dict(file_obj)
                 fcopy["content"] = r[0]
@@ -586,7 +715,10 @@ def handle_post_tool(event: dict[str, Any]) -> dict[str, Any] | None:
                 updated["file"] = fcopy
                 changed = True
         elif isinstance(updated.get("content"), str):
-            r = _fold_single_stream(cfg, tool_name, updated["content"], query, budget, min_lines, pressure_mode, session_id)
+            r = _fold_single_stream(
+                cfg, tool_name, updated["content"], query, budget, min_lines, pressure_mode, session_id,
+                allow_empty_abstention=False,
+            )
             if r is not None:
                 updated["content"] = r[0]
                 changed = True
