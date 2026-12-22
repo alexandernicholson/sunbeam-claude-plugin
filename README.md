@@ -38,7 +38,7 @@ Authentication uses only `SUNBEAM_URL` and `SUNBEAM_API_KEY`, or the URL and
 API key saved by the terminal setup wizard. No hostname or prefix determines
 authentication.
 
-For an existing installation, refresh the marketplace and update to **0.2.2**:
+For an existing installation, refresh the marketplace and update to **0.2.3**:
 
 ```bash
 claude plugin marketplace update sunbeam-marketplace
