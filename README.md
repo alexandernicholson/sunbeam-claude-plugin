@@ -9,7 +9,7 @@ Works out of the box with flagship defaults (**`balanced`** preset): shrinks ver
 - **Zero dependencies:** Pure Python 3 standard library — no `npm install` or `pip install`.
 - **Adaptive Context-Pressure Folding (`PostToolUse`):**
   - Folds verbose `Read`, `Bash`, and `Grep` outputs (`≥100` lines, `22%` budget at `high` effort by default).
-  - Monitors session size via `transcript_path` (`<0.1 ms`) and automatically shifts into tighter adaptive mode (`14%` budget, `≥60` lines) once context passes `65k` tokens — delaying lossy auto-compaction without ever mutating earlier turns.
+  - Monitors session size via `transcript_path` (`<0.1 ms`) and automatically shifts into tighter adaptive mode (`14%` budget, `≥60` lines) once context passes `160k` tokens (aligned with `omp`'s ~80% high-context band) — delaying lossy auto-compaction without ever mutating earlier turns.
   - Respects explicit narrow `Read(offset, limit)` zoom-ins so Claude can always inspect any omitted hunk.
 - **Sunbeam Compaction Anchor (`PreCompact` → `SessionStart[compact]`):**
   - Right before `/compact` or auto-compact, scores your transcript against your active task prompt via Sunbeam `/v1/fold` and re-injects the verbatim top evidence lines (file paths, symbols, line numbers, errors) immediately after compaction.
@@ -78,15 +78,15 @@ python3 scripts/sunbeam_cli.py setup
 
 | Preset | Live Folding | Context Trigger / Adaptive | Compaction Anchor |
 |---|---|---|---|
-| **`balanced`** *(default)* | `22%` budget · `≥100` lines · `high` | Always on · tightens at `65k` tok (`14%` / `≥60` ln) | **On** (`12%`) |
-| **`aggressive`** | `15%` budget · `≥60` lines · `high` | Always on · tightens at `32k` tok (`10%` / `≥40` ln) | **On** (`10%`) |
-| **`light`** | `28%` budget · `≥140` lines · `high` | Waits until `40k` tok · tightens at `85k` tok (`16%`) | **On** (`12%`) |
+| **`balanced`** *(default)* | `22%` budget · `≥100` lines · `high` | Always on · tightens at `160k` tok (`14%` / `≥60` ln) | **On** (`12%`) |
+| **`aggressive`** | `15%` budget · `≥60` lines · `high` | Always on · tightens at `64k` tok (`10%` / `≥40` ln) | **On** (`10%`) |
+| **`light`** | `28%` budget · `≥140` lines · `high` | Waits until `64k` tok · tightens at `160k` tok (`16%`) | **On** (`12%`) |
 | **`compaction-only`** | Off (leaves tool outputs raw) | — | **On** (`14%`) |
 
 ### Quick Config Examples
 ```text
 /sunbeam:config preset light
-/sunbeam:config set min-context 40k
+/sunbeam:config set min-context 64k
 /sunbeam:config set budget 20
 /sunbeam:config set effort low
 /sunbeam:config off

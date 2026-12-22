@@ -155,7 +155,7 @@ class TestSunbeamPluginV2(unittest.TestCase):
         cfg = sunbeam_config.apply_preset("aggressive")
         self.assertEqual(cfg["preset"], "aggressive")
         self.assertEqual(cfg["budget"], 0.15)
-        self.assertEqual(cfg["high_context_tokens"], 32000)
+        self.assertEqual(cfg["high_context_tokens"], 64000)
         mode = stat.S_IMODE(os.stat(self.cfg_path).st_mode)
         self.assertEqual(mode, 0o600)
 
