@@ -1,0 +1,25 @@
+{
+  "name": "sunbeam-marketplace",
+  "owner": {
+    "name": "Alexander Nicholson",
+    "url": "https://github.com/alexandernicholson"
+  },
+  "metadata": {
+    "description": "Sunbeam context-folding plugin for Claude Code"
+  },
+  "plugins": [
+    {
+      "name": "sunbeam",
+      "source": "./",
+      "description": "Attention-trained line-scoring and context-folding for verbose Read, Bash, and Grep outputs via Sunbeam /v1/fold.",
+      "version": "0.1.0",
+      "license": "Apache-2.0",
+      "keywords": [
+        "sunbeam",
+        "context-folding",
+        "context-compression",
+        "hooks"
+      ]
+    }
+  ]
+}

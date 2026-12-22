@@ -1,0 +1,28 @@
+{
+  "description": "Sunbeam attention-trained context folding for verbose Read, Bash, and Grep outputs",
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/sunbeam_hook.py\" prompt",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash|Read|Grep",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/sunbeam_hook.py\" post-tool",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

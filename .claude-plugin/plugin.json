@@ -1,0 +1,19 @@
+{
+  "name": "sunbeam",
+  "version": "0.1.0",
+  "description": "Attention-trained line-scoring and context-folding for Claude Code via Sunbeam /v1/fold. Automatically folds verbose Read, Bash, and Grep outputs while preserving AST dependencies and upstream prompt caching.",
+  "author": {
+    "name": "Alexander Nicholson",
+    "url": "https://github.com/alexandernicholson"
+  },
+  "homepage": "https://github.com/alexandernicholson/sunbeam-claude-plugin",
+  "repository": "https://github.com/alexandernicholson/sunbeam-claude-plugin",
+  "license": "Apache-2.0",
+  "keywords": [
+    "sunbeam",
+    "context-folding",
+    "spotlight",
+    "context-compression",
+    "hooks"
+  ]
+}
