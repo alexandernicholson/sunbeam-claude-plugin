@@ -32,7 +32,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from sunbeam_config import load_effective_config, normalize_base_url
+from sunbeam_config import USER_AGENT, load_effective_config, normalize_base_url
 
 CACHE_DIR = Path.home() / ".cache" / "sunbeam-claude-plugin"
 STATE_DIR = CACHE_DIR / "state"
@@ -296,7 +296,7 @@ def call_sunbeam_fold(
     }
     headers = {
         "Content-Type": "application/json",
-        "User-Agent": "sunbeam-claude-plugin/0.2.0",
+        "User-Agent": USER_AGENT,
     }
     if session_id:
         headers["x-session-id"] = session_id

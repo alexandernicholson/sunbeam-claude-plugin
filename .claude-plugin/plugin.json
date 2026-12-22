@@ -1,6 +1,6 @@
 {
   "name": "sunbeam",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Attention-trained context folding and compaction anchoring for Claude Code via Sunbeam /v1/fold. Features adaptive context-pressure folding, PreCompact -> SessionStart verbatim evidence anchors, and an aesthetic /sunbeam:config interface.",
   "author": {
     "name": "Alexander Nicholson",

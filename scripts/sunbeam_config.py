@@ -18,6 +18,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+VERSION = "0.2.1"
+USER_AGENT = f"sunbeam-claude-plugin/{VERSION}"
+
 CONFIG_DIR = Path.home() / ".config" / "sunbeam-claude-plugin"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 
@@ -152,7 +155,7 @@ def _config_path() -> Path:
 
 
 def normalize_base_url(raw: str) -> str:
-    """Validates `http(s)://host[:port][/prefix]` and strips trailing `/v1/fold` or `/v1/spotlight`."""
+    """Normalize a native endpoint or Pantheon gateway to its unversioned root."""
     v = str(raw).strip().rstrip("/")
     parsed = urlparse(v)
     if parsed.scheme not in ("http", "https"):
@@ -168,8 +171,12 @@ def normalize_base_url(raw: str) -> str:
         if path.endswith(suffix):
             path = path[: -len(suffix)]
             break
-    netloc = parsed.netloc
-    return f"{parsed.scheme}://{netloc}{path}".rstrip("/")
+    if path.endswith("/ai/sunbeam/v1"):
+        path = path[:-3]
+    if (path.endswith("/ai/sunbeam") and parsed.scheme != "https"
+            and parsed.hostname not in ("localhost", "127.0.0.1", "::1")):
+        raise ValueError("Use HTTPS for a remote Pantheon endpoint")
+    return f"{parsed.scheme}://{parsed.netloc}{path}".rstrip("/")
 
 
 def parse_bool(raw: Any) -> bool:
@@ -282,7 +289,9 @@ def load_saved_config() -> dict[str, Any]:
                         try:
                             cfg[k] = coerce_value(k, v)
                         except (ValueError, TypeError):
-                            pass
+                            if k == "url":
+                                # Never send documents or credentials to a fallback host.
+                                cfg[k] = ""
         except Exception:
             pass
     cfg["preset"] = detect_preset(cfg)
@@ -340,6 +349,8 @@ def update_setting(alias: str, raw_val: str) -> tuple[str, Any, dict[str, Any]]:
         raise ValueError(f"Unknown setting {alias!r}. Valid keys: {valid_keys}")
     val = coerce_value(k, raw_val)
     cfg = load_saved_config()
+    if k == "url" and val != cfg["url"]:
+        cfg["api_key"] = ""
     cfg[k] = val
     cfg["preset"] = detect_preset(cfg)
     save_config(cfg)
@@ -378,10 +389,17 @@ def load_effective_config() -> tuple[dict[str, Any], dict[str, str]]:
         if raw is None or not raw.strip():
             continue
         try:
-            cfg[key] = coerce_value(key, raw)
-            overrides[key] = env_name
+            value = coerce_value(key, raw)
         except ValueError:
-            pass
+            if key != "url":
+                continue
+            value = ""
+        # SUNBEAM_URL precedes SUNBEAM_API_KEY in ENV_MAP. A different
+        # endpoint must not inherit the saved server's bearer credential.
+        if key == "url" and value != cfg["url"]:
+            cfg["api_key"] = ""
+        cfg[key] = value
+        overrides[key] = env_name
 
     cfg["preset"] = detect_preset(cfg)
     return cfg, overrides

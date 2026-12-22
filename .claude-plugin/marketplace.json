@@ -12,7 +12,7 @@
       "name": "sunbeam",
       "source": "./",
       "description": "Attention-trained adaptive context folding and PreCompact evidence anchoring for Claude Code via Sunbeam /v1/fold.",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "license": "Apache-2.0",
       "keywords": [
         "sunbeam",

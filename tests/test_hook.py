@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit & integration tests for sunbeam-claude-plugin v0.2.0 (pure Python stdlib)."""
+"""Unit & integration tests for sunbeam-claude-plugin (pure Python stdlib)."""
 from __future__ import annotations
 
 import http.server
@@ -26,7 +26,26 @@ class _MockSunbeamHandler(http.server.BaseHTTPRequestHandler):
     last_headers: dict | None = None
     mode: str = "hit"
 
+    probes: list[tuple[str, str | None]] = []
+
     def do_GET(self):
+        auth = self.headers.get("Authorization")
+        _MockSunbeamHandler.probes.append((self.path, auth))
+        if self.path == "/ai/sunbeam/v1/fold":
+            if self.mode == "redirect":
+                self.send_response(302)
+                self.send_header("Location", "/health")
+            elif self.mode == "denied":
+                self.send_response(403, "private diagnostic")
+            elif self.mode == "misrouted":
+                self._send_json({"ready": True})
+                return
+            elif auth != "Bearer pantheon-test-key":
+                self.send_response(401)
+            else:
+                self.send_response(204)
+            self.end_headers()
+            return
         if self.path == "/redirect-test":
             self.send_response(302)
             self.send_header("Location", "http://127.0.0.1:1/steal")
@@ -123,6 +142,7 @@ class TestSunbeamPluginV2(unittest.TestCase):
         os.environ["SUNBEAM_CONFIG_PATH"] = str(self.cfg_path)
         os.environ["SUNBEAM_URL"] = f"http://127.0.0.1:{self.port}"
         _MockSunbeamHandler.mode = "hit"
+        _MockSunbeamHandler.probes.clear()
         _MockSunbeamHandler.last_payload = None
         _MockSunbeamHandler.last_headers = None
 
@@ -334,6 +354,71 @@ class TestSunbeamPluginV2(unittest.TestCase):
                 "tool_response": {"stdout": doc},
             })
         )
+
+    def test_pantheon_status_and_config_use_the_free_authenticated_probe(self):
+        root = os.environ["SUNBEAM_URL"] + "/ai/sunbeam"
+        os.environ["SUNBEAM_API_KEY"] = "pantheon-test-key"
+        for command, suffix, expected in [
+            ("status", "", "ACTIVE"),
+            ("config", "/v1/", "online"),
+            ("status", "/v1/fold", "authenticated /v1/fold"),
+        ]:
+            with self.subTest(command=command, suffix=suffix):
+                os.environ["SUNBEAM_URL"] = root + suffix
+                output = subprocess.check_output(
+                    [sys.executable, str(ROOT / "scripts" / "sunbeam_cli.py"), command], text=True
+                )
+                self.assertIn(expected, output)
+                self.assertNotIn("Server Traffic", output)
+                self.assertNotIn("pantheon-test-key", output)
+        self.assertEqual(_MockSunbeamHandler.probes, [("/ai/sunbeam/v1/fold", "Bearer pantheon-test-key")] * 3)
+        self.assertIsNone(_MockSunbeamHandler.last_payload)
+
+    def test_pantheon_status_fails_closed_for_auth_errors_and_redirects(self):
+        base = os.environ["SUNBEAM_URL"] + "/ai/sunbeam"
+        for mode, key, expected in [
+            ("hit", "", "SUNBEAM_API_KEY"),
+            ("hit", "wrong-key", "401"),
+            ("denied", "pantheon-test-key", "403"),
+            ("redirect", "pantheon-test-key", "302"),
+            ("misrouted", "pantheon-test-key", "200"),
+        ]:
+            with self.subTest(mode=mode, expected=expected):
+                _MockSunbeamHandler.mode = mode
+                health, metrics, error = sunbeam_cli._probe_server(base, api_key=key)
+                self.assertIsNone(health)
+                self.assertIsNone(metrics)
+                self.assertIn(expected, error)
+                self.assertNotIn("private diagnostic", error)
+                self.assertNotIn("pantheon-test-key", error)
+        self.assertEqual([p for p, _ in _MockSunbeamHandler.probes], ["/ai/sunbeam/v1/fold"] * 4)
+
+    def test_status_does_not_reuse_another_servers_key_or_an_invalid_url(self):
+        native = os.environ["SUNBEAM_URL"]
+        root = native + "/ai/sunbeam"
+        sunbeam_config.update_setting("url", native)
+        sunbeam_config.update_setting("api-key", "native-only")
+        os.environ["SUNBEAM_URL"] = root
+        cfg, _ = sunbeam_config.load_effective_config()
+        self.assertIn("SUNBEAM_API_KEY", sunbeam_cli._probe_config(cfg)[2])
+
+        sunbeam_config.update_setting("url", root)
+        self.assertFalse(sunbeam_config.load_saved_config()["api_key"])
+        os.environ["SUNBEAM_API_KEY"] = "pantheon-test-key"
+        for invalid in ("http://example.org/ai/sunbeam", root + "?key=private", root + "#private"):
+            os.environ["SUNBEAM_URL"] = invalid
+            cfg, _ = sunbeam_config.load_effective_config()
+            self.assertIn("Invalid Sunbeam URL", sunbeam_cli._probe_config(cfg)[2])
+        self.assertEqual(_MockSunbeamHandler.probes, [])
+
+    def test_native_probe_does_not_send_the_pantheon_key(self):
+        health, metrics, error = sunbeam_cli._probe_server(
+            os.environ["SUNBEAM_URL"], api_key="pantheon-test-key"
+        )
+        self.assertEqual(error, "")
+        self.assertTrue(health["ready"])
+        self.assertEqual(metrics["total_requests"], 12)
+        self.assertEqual(_MockSunbeamHandler.probes, [("/health", None), ("/metrics", None)])
 
     def test_aesthetic_cli_status_and_config(self):
         env = dict(os.environ)

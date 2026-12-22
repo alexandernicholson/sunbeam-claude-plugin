@@ -31,6 +31,29 @@ Then inside Claude Code, point Sunbeam at your server once (saved persistently):
 /sunbeam:status
 ```
 
+### Pantheon gateway
+
+If your organization uses Pantheon, use its Claude Code setup page to install
+the plugin. For an existing installation, refresh the marketplace and update:
+
+```bash
+claude plugin marketplace update sunbeam-marketplace
+claude plugin update sunbeam@sunbeam-marketplace
+```
+
+After setting `PANTHEON_API_URL` (ending in `/ai`) and `PANTHEON_API_KEY`
+in your shell profile, add:
+
+```bash
+export SUNBEAM_URL="${PANTHEON_API_URL}/sunbeam"
+export SUNBEAM_API_KEY="$PANTHEON_API_KEY"
+```
+
+Restart Claude Code and run `/sunbeam:status`. The authenticated
+`GET /ai/sunbeam/v1/fold` probe sends no document and uses no inference
+credits. Pantheon does not expose fleet metrics; the savings shown are
+from your local plugin history. Never paste API keys into chat.
+
 ### Option 2 — Single-Session Test (No Install)
 ```bash
 git clone https://github.com/alexandernicholson/sunbeam-claude-plugin.git

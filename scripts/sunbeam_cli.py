@@ -21,12 +21,15 @@ import sys
 import unicodedata
 import urllib.error
 import urllib.request
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 
 from sunbeam_config import (
     CONFIG_FILE,
     PRESETS,
+    USER_AGENT,
+    VERSION,
     apply_preset,
     coerce_value,
     load_effective_config,
@@ -126,27 +129,64 @@ def _box_bot() -> str:
     return f"╰{'─' * (W - 2)}╯"
 
 
-def _probe_server(base_url: str, timeout: float = 2.5) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str]:
+def _probe_server(
+    base_url: str, timeout: float = 2.5, *, api_key: str = ""
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str]:
     try:
         base = normalize_base_url(base_url)
-    except ValueError as exc:
-        return None, None, str(exc)
+    except ValueError:
+        return None, None, "Invalid Sunbeam URL. Use HTTPS for remote Pantheon."
 
-    health, metrics = None, None
-    try:
-        req = urllib.request.Request(f"{base}/health", headers={"User-Agent": "sunbeam-claude-plugin/0.2.0"})
-        with _HTTP_OPENER.open(req, timeout=timeout) as r:
-            health = json.loads(r.read(MAX_PROBE_BYTES).decode("utf-8"))
-    except Exception as exc:
-        return None, None, f"{type(exc).__name__}: {exc}"
+    headers = {"User-Agent": USER_AGENT}
+    if base.endswith("/ai/sunbeam"):
+        # Pantheon deliberately doesn't expose /health or /metrics. This
+        # authenticated GET reaches the engine without sending text or billing.
+        if not api_key:
+            return None, None, "Set SUNBEAM_API_KEY to your Pantheon key."
+        headers["Authorization"] = f"Bearer {api_key}"
+        req = urllib.request.Request(f"{base}/v1/fold", headers=headers)
+        try:
+            with _HTTP_OPENER.open(req, timeout=timeout) as response:
+                if response.status != 204:
+                    return None, None, f"Expected HTTP 204, got {response.status}."
+                return {"gateway": "Pantheon", "ready": True}, None, ""
+        except urllib.error.HTTPError as exc:
+            # Never echo the response body, reason phrase or key into chat.
+            exc.close()
+            errors = {
+                401: "401: Check your Pantheon API key.",
+                403: "403: Sunbeam access denied by Pantheon.",
+                429: "429: Pantheon rate limit reached.",
+            }
+            return None, None, errors.get(exc.code, f"Pantheon returned HTTP {exc.code}.")
+        except (OSError, ValueError, HTTPException) as exc:
+            return None, None, f"Pantheon probe failed ({type(exc).__name__})."
+
+    def fetch(path: str) -> dict[str, Any]:
+        request = urllib.request.Request(f"{base}/{path}", headers=headers)
+        with _HTTP_OPENER.open(request, timeout=timeout) as response:
+            result = json.loads(response.read(MAX_PROBE_BYTES))
+            if not isinstance(result, dict):
+                raise ValueError("Expected a JSON object")
+            return result
 
     try:
-        req_m = urllib.request.Request(f"{base}/metrics", headers={"User-Agent": "sunbeam-claude-plugin/0.2.0"})
-        with _HTTP_OPENER.open(req_m, timeout=timeout) as r:
-            metrics = json.loads(r.read(MAX_PROBE_BYTES).decode("utf-8"))
-    except Exception:
+        health = fetch("health")
+        if not health or health.get("ready") is False:
+            return None, None, "Sunbeam is not ready."
+    except (OSError, ValueError, HTTPException) as exc:
+        return None, None, f"Health check failed ({type(exc).__name__})."
+    try:
+        metrics = fetch("metrics")
+    except (OSError, ValueError, HTTPException):
         metrics = None
     return health, metrics, ""
+
+
+def _probe_config(cfg: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str]:
+    return _probe_server(
+        str(cfg["url"]), timeout=min(10.0, cfg["timeout_ms"] / 1000), api_key=cfg["api_key"]
+    )
 
 
 def _load_local_stats() -> list[dict[str, Any]]:
@@ -170,18 +210,21 @@ def _load_local_stats() -> list[dict[str, Any]]:
 
 def cmd_status() -> int:
     cfg, overrides = load_effective_config()
-    health, metrics, err = _probe_server(str(cfg["url"]))
+    health, metrics, err = _probe_config(cfg)
     enabled = bool(cfg["enabled"])
     badge = "● ACTIVE" if (enabled and health) else ("○ PAUSED" if not enabled else "✕ OFFLINE")
 
     lines = [_box_top("Sunbeam Status", badge)]
-    if isinstance(health, dict):
-        raw_depths = health.get("exit_depths")
-        depths = ",".join(f"L{d}" for d in raw_depths) if isinstance(raw_depths, list) else "?"
+    if health:
         lines.append(_box_row("Server", f"● Online · {cfg['url']}"))
-        lines.append(_box_row("Model", f"{health.get('model')} ({health.get('backend')}, {depths})"))
+        if health.get("gateway") == "Pantheon":
+            lines.append(_box_row("Gateway", "Pantheon · authenticated /v1/fold"))
+        else:
+            raw_depths = health.get("exit_depths")
+            depths = ",".join(f"L{d}" for d in raw_depths) if isinstance(raw_depths, list) else "?"
+            lines.append(_box_row("Model", f"{health.get('model')} ({health.get('backend')}, {depths})"))
     else:
-        lines.append(_box_row("Server", f"✕ Unreachable · {cfg['url']}"))
+        lines.append(_box_row("Server", f"✕ Check failed · {cfg['url']}"))
         lines.append(_box_row("Error", err))
 
     if isinstance(metrics, dict):
@@ -245,8 +288,7 @@ def cmd_status() -> int:
 
 def cmd_config_show() -> int:
     cfg, overrides = load_effective_config()
-    health, _, _ = _probe_server(str(cfg["url"]), timeout=1.5)
-    srv_badge = "● online" if health else "○ offline"
+    health, _, err = _probe_config(cfg)
 
     def _tag(k: str, val_s: str) -> str:
         return f"{val_s}  [{overrides[k]}]" if k in overrides else val_s
@@ -260,7 +302,8 @@ def cmd_config_show() -> int:
     lines = [
         _box_top("Sunbeam Configuration", f"preset: {cfg['preset']}"),
         _box_row("Enabled", _tag("enabled", "● On" if cfg["enabled"] else "○ Off")),
-        _box_row("Server URL", _tag("url", f"{cfg['url']} ({srv_badge})")),
+        _box_row("Server URL", _tag("url", str(cfg["url"]))),
+        _box_row("Connection", "online" if health else err),
         _box_row("API Key", _tag("api_key", _mask_key(str(cfg["api_key"])))),
         _box_row("Effort", _tag("effort", f"{cfg['effort']}  (low | med | high)")),
         _box_mid("Live Tool Folding (PostToolUse)"),
@@ -347,7 +390,7 @@ def cmd_config(args: list[str]) -> int:
 def cmd_setup() -> int:
     """Interactive 4-step aesthetic terminal setup wizard (masks secrets via getpass)."""
     cfg = load_saved_config()
-    print(_box_top("Sunbeam Interactive Setup", "v0.2.0"))
+    print(_box_top("Sunbeam Interactive Setup", f"v{VERSION}"))
     print(_box_line("Configure Sunbeam once — settings persist across sessions."))
     print(_box_bot())
     print()
@@ -361,11 +404,9 @@ def cmd_setup() -> int:
             except ValueError as exc:
                 print(f"    ! Invalid URL: {exc}")
 
-        health, _, err = _probe_server(url, timeout=3.0)
-        if health:
-            print(f"    ● Connected: {health.get('model')} ({health.get('backend')})")
-        else:
-            print(f"    ○ Note: server not reachable right now ({err}) — saving anyway (fail-open).")
+        # Probe once, with the final credentials, in cmd_config_show below.
+        if url != cfg["url"]:
+            cfg["api_key"] = ""
 
         print("\n2/4 Choose a preset:")
         names = list(PRESETS.keys())
