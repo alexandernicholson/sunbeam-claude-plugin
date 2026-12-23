@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
-VERSION = "0.8.1"
+VERSION = "0.9.0"
 USER_AGENT = f"sunbeam-claude-plugin/{VERSION}"
 
 CONFIG_DIR = Path.home() / ".config" / "sunbeam-claude-plugin"
@@ -130,7 +130,7 @@ DEFAULTS: dict[str, Any] = {
     "enabled": True,
     "url": "http://127.0.0.1:8091",
     "api_key": "",
-    "timeout_ms": 12000,
+    "timeout_ms": 30000,
     "auto_reload": True,
     "replace_manual_compact": True,
     "stateful_shaping": True,
@@ -515,8 +515,8 @@ def coerce_value(key: str, raw: Any) -> Any:
         return v
     if key == "timeout_ms":
         v = int(_finite_float(raw, key))
-        if v < 1000 or v > 30000:
-            raise ValueError("timeout_ms must be between 1000 and 30000")
+        if v < 1000 or v > 120000:
+            raise ValueError("timeout_ms must be between 1000 and 120000")
         return v
     if key == "tools":
         return parse_tools(raw)

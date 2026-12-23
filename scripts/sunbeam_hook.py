@@ -476,23 +476,28 @@ def _fold_single_stream(
             return None
 
     # 2) Model-first prep for short-line-count outputs:
-    #    - Pretty-print compact JSON (>=6KB) so Sunbeam-1 scores EVERY JSON item/field by attention!
-    #    - Otherwise only cap truly pathological >2,000-char single-line blobs (base64 / minified JS).
+    #    - Pretty-print compact JSON (>=6KB) 1 record per line so Sunbeam-1 scores EVERY record!
+    #    - Any other bulky output (>=6KB AND >=15 lines, e.g. dense WebFetch Markdown / CSV / logs)
+    #      also goes straight to Sunbeam-1 instead of bypassing on line count!
+    #    - Only cap truly pathological >2,000-char single-line blobs (base64 / minified JS) with <15 lines.
     work_text = raw_text
     work_lines = lines
     work_n_lines = n_lines
-    formatted_json = False
+    send_to_model = n_lines >= min_lines
 
-    if n_lines < min_lines:
+    if not send_to_model:
         if shape_enabled and is_non_file and len(raw_text) >= 6000:
             pretty = format_json_for_model(raw_text, min_chars=6000)
             if pretty is not None:
                 work_text = pretty
                 work_lines = split_lines_lf(pretty)
                 work_n_lines = len(work_lines)
-                formatted_json = True
+                send_to_model = True
 
-        if not formatted_json:
+        if not send_to_model and shape_enabled and len(raw_text) >= 6000 and n_lines >= 15:
+            send_to_model = True
+
+        if not send_to_model:
             if shape_enabled and len(raw_text) >= 4000 and any(len(ln) > PATHOLOGICAL_LINE_CAP for ln in lines):
                 spill_p = save_spill_artifact(session_id, tool_name, raw_text) if (is_non_file and session_id) else ""
                 capped, n_cap = cap_long_lines(raw_text, max_line_chars=PATHOLOGICAL_LINE_CAP, spill_path=spill_p, raw_offsets=True)

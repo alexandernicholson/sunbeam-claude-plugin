@@ -350,7 +350,8 @@ class TestSunbeamV08(unittest.TestCase):
             self.assertEqual(srv.spotlight_calls, 1)
             self.assertIn("focus", srv.last_spotlight["questions"])
             self.assertIn("state", srv.last_spotlight["questions"])
-            self.assertEqual(srv.last_spotlight["thinking"], "low")
+            self.assertEqual(srv.last_spotlight["thinking"], "med")
+            self.assertEqual(r1["granularity"], "region")
             self.assertGreaterEqual(r1["turns_verbatim"], 1)
             # Auth turn kept verbatim in summary!
             fork_txt = Path(r1["fork_path"]).read_text(encoding="utf-8")
@@ -589,6 +590,67 @@ class TestSunbeamV08(unittest.TestCase):
 
         # 10) P1 #6 (Helium): `NaN` scores clamp to 0.0 (never 1.0)!
         self.assertEqual(sunbeam_shake._extract_probe_scores({"scores": [float("nan"), 0.5]}, 2), [0.0, 0.5])
+
+    def test_v09_dynamic_prob_budget_char_trigger_and_region_compaction(self):
+        # 1) Dynamic probability budgeting trims p=0.002 padding noise when Sunbeam-1 has sharp hits!
+        lines = [f"noise_line_{i}" for i in range(100)]
+        lines[50] = "EXACT_NEEDLE_LINE_50"
+        scores = [
+            {
+                "line": i,
+                "evidence_prob": 0.96 if i == 50 else 0.002,
+                "dependency_prob": 0.90 if i == 50 else 0.003,
+                "kept": i < 25 or i == 50,  # server padded 25 noise lines!
+            }
+            for i in range(100)
+        ]
+        mask = sunbeam_shape.keep_mask_from_fold_response(lines, {"scores": scores}, budget=0.25, dynamic_prob=True)
+        self.assertIsNotNone(mask)
+        kept_indices = [i for i, k in enumerate(mask) if k]
+        self.assertIn(50, kept_indices)
+        # Only ~5 lines (50 +/- 2) kept instead of 26 padded lines!
+        self.assertLessEqual(len(kept_indices), 8)
+
+        # 2) Char-threshold trigger: 30-line 9KB non-JSON Markdown WebFetch goes straight to Sunbeam-1!
+        with _MockV08Server() as srv:
+            os.environ["SUNBEAM_URL"] = srv.url
+            sid = "sess-v09-char"
+            md_lines = [f"Paragraph {i}: " + ("general documentation filler text " * 10) for i in range(30)]
+            md_lines[18] = "CRITICAL_TARGET: exponential retry schedule 10s, 60s, 300s"
+            calls_before = srv.fold_calls
+            r_md = sunbeam_hook.handle_post_tool(
+                {
+                    "session_id": sid,
+                    "tool_name": "WebFetch",
+                    "tool_input": {"url": "https://docs.example.org/retry", "prompt": "retry schedule"},
+                    "tool_response": {"result": "\n".join(md_lines), "bytes": len("\n".join(md_lines))},
+                }
+            )
+            self.assertIsNotNone(r_md)
+            self.assertEqual(srv.fold_calls, calls_before + 1)
+            self.assertIn("CRITICAL_TARGET", r_md["hookSpecificOutput"]["updatedToolOutput"]["result"])
+
+            # 3) Region-level Dual-Probe Spotlight keeps buried 4.5KB error inside a tool_result (no 3k chop!)
+            csid = str(uuid.uuid4())
+            tp = self.proj_dir / f"{csid}.jsonl"
+            u1, a1, r1, a2, r2, u3, a3 = [str(uuid.uuid4()) for _ in range(7)]
+            buried = ("INFO ok line\n" * 320) + "priority FATAL_POOL_EXHAUSTED_AT_4500\n"
+            noisy = "\n".join(f"asset_{k}.png" for k in range(120))
+            rows = [
+                {"type": "user", "uuid": u1, "parentUuid": None, "sessionId": csid, "message": {"role": "user", "content": "Debug outage"}},
+                {"type": "assistant", "uuid": a1, "parentUuid": u1, "sessionId": csid, "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls assets"}}]}},
+                {"type": "user", "uuid": r1, "parentUuid": a1, "sessionId": csid, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": noisy}]}},
+                {"type": "assistant", "uuid": a2, "parentUuid": r1, "sessionId": csid, "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t2", "name": "Bash", "input": {"command": "tail prod.log"}}]}},
+                {"type": "user", "uuid": r2, "parentUuid": a2, "sessionId": csid, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t2", "content": buried}]}},
+                {"type": "user", "uuid": u3, "parentUuid": r2, "sessionId": csid, "message": {"role": "user", "content": "Fix priority pool bug"}},
+                {"type": "assistant", "uuid": a3, "parentUuid": u3, "sessionId": csid, "message": {"role": "assistant", "content": [{"type": "text", "text": "Fixing."}]}},
+            ]
+            tp.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            cp = sunbeam_shake.compact_session(tp, keep_recent_turns=1)
+            self.assertTrue(cp["ok"])
+            self.assertEqual(cp["granularity"], "region")
+            ftxt = Path(cp["fork_path"]).read_text(encoding="utf-8")
+            self.assertIn("FATAL_POOL_EXHAUSTED_AT_4500", ftxt)
 
 
 if __name__ == "__main__":

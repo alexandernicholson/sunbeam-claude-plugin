@@ -12,7 +12,6 @@ Exposes 6 context-spotlight tools that share the active session's Prefix-KV cach
 """
 from __future__ import annotations
 
-import concurrent.futures
 import fnmatch
 import hashlib
 import json
@@ -44,6 +43,12 @@ from sunbeam_client import (  # noqa: E402
 )
 from sunbeam_config import VERSION, load_effective_config, parse_bool  # noqa: E402
 from sunbeam_shake import compact_session, resolve_transcript_path, shake_session  # noqa: E402
+from sunbeam_shape import (  # noqa: E402
+    PATHOLOGICAL_LINE_CAP,
+    keep_mask_from_fold_response,
+    render_masked_lines,
+    restore_structural_headers,
+)
 
 SUPPORTED_PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
 DEFAULT_PROTOCOL = "2025-03-26"
@@ -51,7 +56,8 @@ DEFAULT_PROTOCOL = "2025-03-26"
 MAX_FILE_BYTES = 4 * 1024 * 1024
 MAX_SLICE_SCAN_BYTES = 32 * 1024 * 1024
 MAX_RAW_TEXT_BYTES = 2 * 1024 * 1024
-MAX_REPO_FILE_BYTES = 256 * 1024
+MAX_REPO_FILE_BYTES = 1024 * 1024
+MAX_FIND_FILE_LINES = 6000
 MAX_REPO_DISCOVERY = 2000
 MAX_RPC_LINE_BYTES = 4 * 1024 * 1024
 SKIP_DIRS = frozenset(
@@ -145,7 +151,7 @@ TOOLS_SPEC: list[dict[str, Any]] = [
                 "effort": {
                     "type": "string",
                     "enum": ["low", "med", "high"],
-                    "description": "Stage-2 localization depth tier (default: 'med' for fast L12->L16 cascade; pass 'high' for deepest scoring).",
+                    "description": "Stage-2 localization depth tier (default: active Sunbeam config effort).",
                 },
             },
             "required": ["query"],
@@ -643,11 +649,19 @@ def _handle_focus_file(args: dict[str, Any], cfg: dict[str, Any]) -> tuple[str, 
         body, n_kept = render_low_conf_preview(lines, res, budget, line_numbers=True, start_line=start_ln)
         tier = "preview"
     else:
-        numbered = _number_folded_from_scores(lines, res, start_ln)
-        if numbered is not None:
-            body, n_kept = numbered
+        k_mask = keep_mask_from_fold_response(lines, res, budget, dynamic_prob=True)
+        if k_mask is not None:
+            k_mask = restore_structural_headers(lines, k_mask, file_path=path_s, tool_name="Read")
+            body, shown_l, _ = render_masked_lines(
+                lines, k_mask, start_line=start_ln, include_line_numbers=True, max_line_chars=PATHOLOGICAL_LINE_CAP
+            )
+            n_kept = len(shown_l)
         else:
-            body = _rebase_folded_document(str(res.get("folded_document") or ""), start_ln)
+            numbered = _number_folded_from_scores(lines, res, start_ln)
+            if numbered is not None:
+                body, n_kept = numbered
+            else:
+                body = _rebase_folded_document(str(res.get("folded_document") or ""), start_ln)
 
     comp_pct = max(0.0, round(100.0 * (1.0 - (min(n_kept, n_lines) / max(n_lines, 1))), 1))
     cached = int(res.get("cached_tokens") or 0)
@@ -910,8 +924,8 @@ def _lexical_rank_candidates(files: list[Path], root_real: Path, query: str, lim
     return [p for _, _, p in scored[:limit]]
 
 
-def _extract_file_symbol_digest(p: Path, root_real: Path) -> str | None:
-    """Fast 4KB `O_NOFOLLOW | O_NONBLOCK` scan producing `rel_path :: sym1, sym2, ...` for Stage-1 ranking."""
+def _extract_file_symbol_digest(p: Path, root_real: Path, query_tokens: set[str] | None = None) -> str | None:
+    """Full-file `O_NOFOLLOW | O_NONBLOCK` symbol scan (up to 256 KB) producing `rel_path :: sym1, sym2, ...`."""
     rel = p.relative_to(root_real).as_posix()
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
@@ -922,28 +936,36 @@ def _extract_file_symbol_digest(p: Path, root_real: Path) -> str | None:
                 return None
             with os.fdopen(fd, "rb") as f:
                 fd = -1
-                sample = f.read(4096)
+                sample = f.read(256 * 1024)
         finally:
             if fd >= 0:
                 os.close(fd)
     except OSError:
         return None
-    if _is_binary_bytes(sample):
+    if _is_binary_bytes(sample[:8192]):
         return None
-    syms: list[str] = []
+    hit_syms: list[str] = []
+    pub_syms: list[str] = []
+    priv_syms: list[str] = []
     seen: set[str] = set()
+    qtoks = query_tokens or set()
     for ln in sample.decode("utf-8", errors="ignore").splitlines():
         m = _SYMBOL_DEF_RE.match(ln)
         if m:
             sym = m.group(1)
             if sym not in seen:
                 seen.add(sym)
-                syms.append(sym)
-                if len(syms) >= 10:
-                    break
+                sym_l = sym.lower()
+                if qtoks and any(t in sym_l for t in qtoks):
+                    hit_syms.append(sym)
+                elif sym.startswith("_"):
+                    priv_syms.append(sym)
+                else:
+                    pub_syms.append(sym)
+    syms = (hit_syms + pub_syms + priv_syms)[:40]
     if syms:
-        return f"{rel} :: {', '.join(syms)}"[:180]
-    return rel[:180]
+        return f"{rel} :: {', '.join(syms)}"[:600]
+    return rel[:240]
 
 
 def _find_explicitly_named_files(files: list[Path], root_real: Path, query: str) -> list[Path]:
@@ -990,10 +1012,11 @@ def _stage1_spotlight_rank_files(
     """
     pinned_order = _find_explicitly_named_files(files, root_real, query)
     pinned_set = set(pinned_order)
+    q_toks = {t.lower() for t in _WORD_RE.findall(query[:2000]) if len(t) >= 3 and t.lower() not in _STOPWORDS}
     catalog_by_path: dict[Path, str] = {}
     unpinned: list[tuple[Path, str]] = []
     for p in files:
-        dig = _extract_file_symbol_digest(p, root_real)
+        dig = _extract_file_symbol_digest(p, root_real, query_tokens=q_toks)
         if dig is not None:
             catalog_by_path[p] = dig
             if p not in pinned_set:
@@ -1130,7 +1153,7 @@ def _handle_find(args: dict[str, Any], cfg: dict[str, Any], *, tool_label: str =
     root_s = str(args.get("root") or "").strip()
     default_max = 5 if tool_label == "sunbeam_find" else 10
     cap_max = 25 if tool_label == "sunbeam_find" else 40
-    default_effort = "med" if tool_label == "sunbeam_find" else str(cfg["effort"])
+    default_effort = str(cfg["effort"])
     try:
         root = _resolve_workspace_path(root_s, require_file=False) if root_s else _workspace_root()
         if not root.is_dir():
@@ -1147,15 +1170,16 @@ def _handle_find(args: dict[str, Any], cfg: dict[str, Any], *, tool_label: str =
         return f"No searchable text files found under {root.name} (glob={glob_pat or '*'}).", False
 
     t0 = time.monotonic()
-    timeout_s = max(5.0, float(cfg["timeout_ms"]) / 1000.0)
-    deadline = t0 + max(20.0, min(60.0, timeout_s * 3.5))
+    timeout_s = max(30.0, float(cfg["timeout_ms"]) / 1000.0)
+    deadline = t0 + max(90.0, min(180.0, timeout_s * 4.0))
     stage1_cands, s1_mode, s1_lat, s1_tin, s1_tc = _stage1_spotlight_rank_files(
         all_cands, root, query, cfg, max_files, timeout_s, deadline
     )
     if not stage1_cands:
         return "No readable non-binary files matched.", False
 
-    # Stage 2: Parallel passage localization across Stage-1 winners (max_workers=3) within shared deadline
+    # Stage 2: Full-file passage localization (up to 6,000 lines / 1 MiB, zero 1200-line blind spot!)
+    # Shares `_active_session_id()` so follow-up `sunbeam_focus_file` hits the warm Prefix-KV cache!
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fold_query = f"Find the most relevant definitions, logic, and evidence lines for:\n{redact_secret_text(query)[:1500]}"
     sess_id = _active_session_id()
@@ -1166,7 +1190,7 @@ def _handle_find(args: dict[str, Any], cfg: dict[str, Any], *, tool_label: str =
         idx, p, s1_sc, is_pin = entry
         rel = p.relative_to(root).as_posix()
         rem = deadline - time.monotonic()
-        if rem <= 1.5:
+        if rem <= 2.0:
             return rel, is_pin, s1_sc, 0.0, [], 0, 0, 0.0, 0, 0, "deadline", False
         try:
             fd = os.open(str(p), flags)
@@ -1188,8 +1212,8 @@ def _handle_find(args: dict[str, Any], cfg: dict[str, Any], *, tool_label: str =
         if not flines:
             return rel, is_pin, s1_sc, 0.0, [], 0, 0, 0.0, 0, 0, "", False
 
-        was_capped = len(flines) > 1200
-        capped = flines[:1200]
+        was_capped = len(flines) > MAX_FIND_FILE_LINES
+        capped = flines[:MAX_FIND_FILE_LINES]
         doc = "\n".join(capped)
         try:
             res = call_sunbeam_fold(
@@ -1198,8 +1222,8 @@ def _handle_find(args: dict[str, Any], cfg: dict[str, Any], *, tool_label: str =
                 query=f"File: {rel}\n{fold_query}",
                 effort=effort,
                 budget=0.18,
-                session_id=f"{sess_id}-find-s2-{idx}",
-                timeout_s=min(timeout_s, max(2.0, rem)),
+                session_id=sess_id,
+                timeout_s=min(75.0, max(15.0, rem)),
                 api_key=str(cfg.get("api_key") or ""),
                 include_dependencies=True,
             )
@@ -1244,11 +1268,10 @@ def _handle_find(args: dict[str, Any], cfg: dict[str, Any], *, tool_label: str =
         peak, spans = _merge_heat_spans(capped, ev_by_line, kept_set)
         return rel, is_pin, s1_sc, peak, spans, len(capped), len(doc), lat, tin, tc, "", was_capped
 
+    # Localize in strict Stage-1 priority order (avoids single-GPU queue starvation on huge files!)
     results: list[tuple[str, bool, float, float, list[tuple[int, int, float, list[tuple[int, str]]]], int, int, float, int, int, str, bool]] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(3, len(stage1_cands))) as pool:
-        futs = [pool.submit(_localize_one, (i, p, sc, pin)) for i, (p, sc, pin) in enumerate(stage1_cands)]
-        for fut in concurrent.futures.as_completed(futs):
-            results.append(fut.result())
+    for i, (p, sc, pin) in enumerate(stage1_cands):
+        results.append(_localize_one((i, p, sc, pin)))
 
     ranked: list[tuple[bool, float, float, str, list[tuple[int, int, float, list[tuple[int, str]]]], bool]] = []
     tot_lines = 0
@@ -1294,7 +1317,7 @@ def _handle_find(args: dict[str, Any], cfg: dict[str, Any], *, tool_label: str =
     kept_total = 0
     for rank_i, (is_pin, peak, _s1_sc, rel, spans, was_capped) in enumerate(top, 1):
         pin_tag = " · pinned" if is_pin else ""
-        cap_tag = " · first 1200 lines scanned" if was_capped else ""
+        cap_tag = f" · first {MAX_FIND_FILE_LINES} lines scanned" if was_capped else ""
         range_tags = ", ".join(f"L{s}–L{e}" for s, e, _, _ in spans) or "no hits"
         out_lines.append(f"\n{rank_i}. `{rel}` [{range_tags} · peak={peak:.2f}{pin_tag}{cap_tag}]")
         for s_ln, e_ln, sp_peak, sp_lines in spans:
@@ -1416,11 +1439,18 @@ def _handle_focus_log(args: dict[str, Any], cfg: dict[str, Any]) -> tuple[str, b
         body, n_kept = render_low_conf_preview(lines, res, budget, line_numbers=True, start_line=start_ln)
         tier = "preview"
     else:
-        numbered = _number_folded_from_scores(lines, res, start_ln)
-        if numbered is not None:
-            body, n_kept = numbered
+        k_mask = keep_mask_from_fold_response(lines, res, budget, dynamic_prob=True)
+        if k_mask is not None:
+            body, shown_l, _ = render_masked_lines(
+                lines, k_mask, start_line=start_ln, include_line_numbers=True, max_line_chars=PATHOLOGICAL_LINE_CAP
+            )
+            n_kept = len(shown_l)
         else:
-            body = _rebase_folded_document(str(res.get("folded_document") or ""), start_ln)
+            numbered = _number_folded_from_scores(lines, res, start_ln)
+            if numbered is not None:
+                body, n_kept = numbered
+            else:
+                body = _rebase_folded_document(str(res.get("folded_document") or ""), start_ln)
 
     comp_pct = max(0.0, round(100.0 * (1.0 - (min(n_kept, n_lines) / max(n_lines, 1))), 1))
     tier_tag = f" · {tier}" if tier != "hit" else ""

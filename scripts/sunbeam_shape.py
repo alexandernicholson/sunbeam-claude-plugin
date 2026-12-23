@@ -686,10 +686,25 @@ def render_masked_lines(
     return "\n".join(out), shown, hidden
 
 
-def keep_mask_from_fold_response(lines: list[str], res: dict[str, Any], budget: float) -> list[bool] | None:
+def keep_mask_from_fold_response(
+    lines: list[str],
+    res: dict[str, Any],
+    budget: float,
+    *,
+    dynamic_prob: bool = True,
+    ev_threshold: float = 0.12,
+    dep_threshold: float = 0.20,
+    strong_ev_threshold: float = 0.25,
+    hunk_radius: int = 2,
+) -> list[bool] | None:
     """
-    Builds a boolean `keep_mask` aligned 1:1 with `lines` from `/v1/fold` `kept_indices` or
-    `scores`/`line_scores` (supporting both dict rows and float arrays, guarding `bool` & `NaN`).
+    Builds a boolean `keep_mask` aligned 1:1 with `lines` from `/v1/fold` `scores`/`kept_indices`.
+
+    When `dynamic_prob=True` and calibrated per-line `evidence_prob` scores are present with a
+    clear high-confidence hit (`max_ev >= 0.45`), treats `budget` as a CEILING rather than a
+    fixed padding floor: keeps lines where `evidence_prob >= 0.12` or `dependency_prob >= 0.20`
+    plus a `±2` hunk radius around strong hits (`evidence_prob >= 0.25`), preventing Sunbeam-1's
+    calibrated signal from being padded with `p = 0.002` noise lines!
     """
     n = len(lines)
     if n == 0 or not isinstance(res, dict):
@@ -708,40 +723,87 @@ def keep_mask_from_fold_response(lines: list[str], res: dict[str, Any], budget: 
     scores = res.get("line_scores") or res.get("scores")
     if isinstance(scores, list) and scores:
         if isinstance(scores[0], dict):
-            any_kept = False
+            ev_map: dict[int, float] = {}
+            dep_map: dict[int, float] = {}
+            srv_kept: set[int] = set()
+            has_ev_field = False
             for e in scores:
-                if (
-                    isinstance(e, dict)
-                    and e.get("kept") is True
-                    and isinstance(e.get("line"), int)
-                    and not isinstance(e.get("line"), bool)
-                ):
-                    lidx = e["line"]
-                    if 0 <= lidx < n:
-                        mask[lidx] = True
-                        any_kept = True
-            if any_kept:
-                return mask
-            scored_pairs: list[tuple[float, int]] = []
-            for e in scores:
-                if (
-                    isinstance(e, dict)
-                    and isinstance(e.get("line"), int)
-                    and not isinstance(e.get("line"), bool)
-                    and 0 <= e["line"] < n
-                ):
-                    val = e.get("evidence_prob") if e.get("evidence_prob") is not None else e.get("score")
+                if not isinstance(e, dict):
+                    continue
+                lidx = e.get("line")
+                if not isinstance(lidx, int) or isinstance(lidx, bool) or not (0 <= lidx < n):
+                    continue
+                if e.get("kept") is True:
+                    srv_kept.add(lidx)
+                raw_ev = e.get("evidence_prob")
+                if raw_ev is not None:
+                    has_ev_field = True
                     try:
-                        fv = float(val or 0.0)
-                        if not math.isfinite(fv):
-                            fv = 0.0
+                        fv = float(raw_ev)
+                        ev_map[lidx] = fv if math.isfinite(fv) else 0.0
                     except (TypeError, ValueError):
-                        fv = 0.0
-                    scored_pairs.append((fv, e["line"]))
-            if scored_pairs:
+                        ev_map[lidx] = 0.0
+                else:
+                    raw_sc = e.get("score")
+                    try:
+                        fv = float(raw_sc or 0.0)
+                        ev_map[lidx] = fv if math.isfinite(fv) else 0.0
+                    except (TypeError, ValueError):
+                        ev_map[lidx] = 0.0
+                raw_dep = e.get("dependency_prob")
+                if raw_dep is not None:
+                    try:
+                        dv = float(raw_dep)
+                        dep_map[lidx] = dv if math.isfinite(dv) else 0.0
+                    except (TypeError, ValueError):
+                        dep_map[lidx] = 0.0
+
+            # Probability-driven dynamic budgeting when Sunbeam-1 has clear calibrated hits!
+            max_ev = max(ev_map.values(), default=0.0) if has_ev_field else 0.0
+            if dynamic_prob and has_ev_field and max_ev >= 0.45:
+                selected: set[int] = set()
+                for idx, ev in ev_map.items():
+                    dep = dep_map.get(idx, 0.0)
+                    if ev >= ev_threshold or dep >= dep_threshold:
+                        selected.add(idx)
+                    if ev >= strong_ev_threshold:
+                        for d in range(-hunk_radius, hunk_radius + 1):
+                            nb = idx + d
+                            if 0 <= nb < n:
+                                selected.add(nb)
+                # Preserve opening structural envelope (e.g. JSON `{` / `"key": [` or top header)
+                for head_i in range(min(3, n)):
+                    h_ln = lines[head_i].strip()
+                    if h_ln in ("{", "[") or h_ln.endswith(("{", "[")) or dep_map.get(head_i, 0.0) >= 0.05:
+                        selected.add(head_i)
+                if n > 1 and lines[-1].strip() in ("}", "]", "},", "],"):
+                    selected.add(n - 1)
+
+                ceil_k = max(8, min(n, int(round(n * max(0.05, min(0.95, float(budget)))))))
+                if len(selected) > ceil_k:
+                    ranked_sel = sorted(
+                        selected,
+                        key=lambda i: (
+                            -max(ev_map.get(i, 0.0), 0.85 * dep_map.get(i, 0.0)),
+                            -(1 if i in srv_kept else 0),
+                            i,
+                        ),
+                    )[:ceil_k]
+                    selected = set(ranked_sel)
+
+                if len(selected) >= min(3, n):
+                    for idx in selected:
+                        mask[idx] = True
+                    return mask
+
+            if srv_kept:
+                for idx in srv_kept:
+                    mask[idx] = True
+                return mask
+            if ev_map:
                 k = max(1, min(n, int(round(n * max(0.05, min(0.95, float(budget)))))))
-                scored_pairs.sort(key=lambda x: (-x[0], x[1]))
-                for _, idx in scored_pairs[:k]:
+                top_idx = sorted(ev_map.keys(), key=lambda i: (-ev_map[i], i))[:k]
+                for idx in top_idx:
                     mask[idx] = True
                 return mask
             return None

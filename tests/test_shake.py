@@ -31,6 +31,10 @@ class _MockShakeHandler(http.server.BaseHTTPRequestHandler):
             return
         n = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(n).decode("utf-8"))
+        if "document" not in body:
+            self.send_response(404)
+            self.end_headers()
+            return
         lines = body["document"].splitlines()
         kept = [lines[0], lines[min(10, len(lines) - 1)], lines[-1]]
         resp = {
