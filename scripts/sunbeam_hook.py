@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -518,14 +519,120 @@ def _fold_mcp_content_list(
     return out_blocks, changed
 
 
-def handle_prompt(event: dict[str, Any]) -> None:
+_LOCAL_SLASH_PREFIXES = (
+    "/sunbeam:status",
+    "/sunbeam:config",
+    "/sunbeam:compact",
+    "/sunbeam:shake",
+    "/sunbeam:restore",
+    "/sunbeam:statusline",
+)
+
+
+def _split_local_args(rest: str, *, allow_multiword_query: bool = False) -> list[str]:
+    """Splits local slash-command args cleanly, keeping unquoted multi-word `--query ...` intact."""
+    if not rest:
+        return []
+    if "\x00" in rest:
+        raise ValueError("Invalid NUL character in command arguments.")
+    toks = shlex.split(rest)
+    if not allow_multiword_query or "--query" not in toks:
+        return toks
+    # Merge unquoted words following `--query` up to the next `--flag` token so `--query fix auth bug` works!
+    out: list[str] = []
+    i = 0
+    while i < len(toks):
+        tok = toks[i]
+        if tok == "--query" and i + 1 < len(toks):
+            q_words: list[str] = []
+            j = i + 1
+            while j < len(toks) and not toks[j].startswith("-"):
+                q_words.append(toks[j])
+                j += 1
+            out.append("--query")
+            if q_words:
+                out.append(" ".join(q_words))
+            i = j
+        else:
+            out.append(tok)
+            i += 1
+    return out
+
+
+def _try_local_slash_command(event: dict[str, Any]) -> dict[str, Any] | None:
+    """
+    Executes `/sunbeam:{status,config,compact,shake,restore,statusline}` 100% locally in Python
+    via `UserPromptSubmit` (`continue: false`) — ZERO LLM API calls, ZERO tokens burned,
+    ZERO Bash tool-call noise, and works even at 100% full context using exact `transcript_path`!
+    Always fails CLOSED (never forwards raw slash-command args to the remote LLM on error).
+    """
+    prompt = str(event.get("prompt") or "").strip()
+    if not prompt or len(prompt) > 4096 or "\n" in prompt or "\r" in prompt:
+        return None
+    parts = prompt.split(None, 1)
+    head = parts[0].lower()
+    if head not in _LOCAL_SLASH_PREFIXES:
+        return None
+
+    sub = head.split(":", 1)[1]
+    rest = parts[1].strip() if len(parts) > 1 else ""
+    try:
+        args = _split_local_args(rest, allow_multiword_query=(sub in ("compact", "shake")))
+    except ValueError:
+        return {
+            "continue": False,
+            "stopReason": "\nError: invalid or unmatched quote in command arguments.",
+        }
+
+    try:
+        # Lazy import so normal non-slash prompts pay zero CLI/shake import overhead (<2ms)!
+        import sunbeam_cli  # noqa: E402
+
+        cwd = str(event.get("cwd") or "")
+        tp = str(event.get("transcript_path") or "")
+        sid = str(event.get("session_id") or "")
+        box_w = sunbeam_cli.get_panel_width()
+        if sub == "status":
+            text, _ = sunbeam_cli.render_status(width=box_w, color_mode="never", cwd=cwd)
+        elif sub == "config":
+            text, _ = sunbeam_cli.render_config(args, width=box_w, color_mode="never", forbid_secret_chat=True)
+        elif sub == "compact":
+            text, _ = sunbeam_cli.render_compact(args, default_transcript=tp, cwd=cwd, width=box_w, color_mode="never")
+        elif sub == "shake":
+            text, _ = sunbeam_cli.render_shake(
+                args, default_transcript=tp, cwd=cwd, forbid_in_place=True, width=box_w, color_mode="never"
+            )
+        elif sub == "restore":
+            text, _ = sunbeam_cli.render_restore(
+                args, width=box_w, color_mode="never", forbid_session_id=sid, forbid_force=True
+            )
+        elif sub == "statusline":
+            text, _ = sunbeam_cli.render_statusline_cmd(args, width=box_w, color_mode="never")
+        else:
+            return None
+        return {"continue": False, "stopReason": f"\n{text}"}
+    except Exception:
+        return {
+            "continue": False,
+            "stopReason": f"\nSunbeam command `/sunbeam:{sub}` encountered an internal error.",
+        }
+
+
+def handle_prompt(event: dict[str, Any]) -> dict[str, Any] | None:
     session_id = str(event.get("session_id") or "")
     prompt = str(event.get("prompt") or "")
-    _save_session_prompt(session_id, prompt)
     cwd = str(event.get("cwd") or "")
     tp = str(event.get("transcript_path") or "")
     if cwd and session_id:
         save_cwd_session(cwd, session_id, tp, state_dir=STATE_DIR)
+
+    # Zero-LLM-turn local execution for /sunbeam:* commands (don't overwrite saved task prompt!)
+    local_resp = _try_local_slash_command(event)
+    if local_resp is not None:
+        return local_resp
+
+    _save_session_prompt(session_id, prompt)
+    return None
 
 
 def handle_post_tool(event: dict[str, Any]) -> dict[str, Any] | None:
@@ -913,7 +1020,9 @@ def main() -> int:
             return 0
 
         if mode == "prompt":
-            handle_prompt(event)
+            out = handle_prompt(event)
+            if out is not None:
+                sys.stdout.write(json.dumps(out))
         elif mode == "post-tool":
             out = handle_post_tool(event)
             if out is not None:

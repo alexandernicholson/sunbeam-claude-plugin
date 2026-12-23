@@ -259,15 +259,21 @@ def write_secure(path: Path, text: str) -> bool:
     if not ensure_secure_dir(path.parent):
         return False
     tmp: Path | None = None
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-")
+    tmp = Path(tmp_name)
     try:
-        fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-")
-        tmp = Path(tmp_name)
         os.chmod(tmp, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = -1
             f.write(text)
         os.replace(tmp, path)
         return True
     except OSError:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         if tmp is not None:
             try:
                 tmp.unlink(missing_ok=True)

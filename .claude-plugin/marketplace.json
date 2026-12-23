@@ -5,14 +5,14 @@
     "url": "https://github.com/alexandernicholson"
   },
   "metadata": {
-    "description": "Full-stack Sunbeam context-folding, MCP spotlight, scout subagent, and instant session compaction plugin for Claude Code"
+    "description": "Full-stack Sunbeam context-folding, native CC UI/statusLine/TUI, MCP spotlight, scout subagent, and instant session compaction plugin for Claude Code"
   },
   "plugins": [
     {
       "name": "sunbeam",
       "source": "./",
-      "description": "Full-stack attention-trained context folding for Claude Code: adaptive PostToolUse hooks, 5 Sunbeam MCP spotlight tools, sunbeam-scout subagent, instant Sunbeam compaction, and automatic exit-shake.",
-      "version": "0.3.1",
+      "description": "Full-stack attention-trained context folding for Claude Code: native /plugin userConfig, live statusLine, zero-LLM commands, mouse-enabled curses TUI, 5 Sunbeam MCP tools, sunbeam-scout subagent, and instant compaction.",
+      "version": "0.4.0",
       "license": "Apache-2.0",
       "keywords": [
         "sunbeam",
@@ -23,7 +23,9 @@
         "mcp",
         "hooks",
         "subagent",
-        "skill"
+        "skill",
+        "statusline",
+        "tui"
       ]
     }
   ]

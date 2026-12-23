@@ -1,6 +1,7 @@
 ---
-description: View or configure Sunbeam presets, server URL, folding tools, exit auto-shake, and compaction settings
+description: View or configure Sunbeam presets, server URL, folding tools, exit auto-shake, and compaction (runs locally with zero LLM tokens)
 argument-hint: "[show | preset <balanced|aggressive|light|compaction-only> | set <key> <value> | on | off | reset]"
+disable-model-invocation: true
 allowed-tools: Bash
 ---
 

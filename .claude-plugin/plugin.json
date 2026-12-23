@@ -1,7 +1,7 @@
 {
   "name": "sunbeam",
-  "version": "0.3.1",
-  "description": "Full-stack attention-trained context folding for Claude Code: adaptive PostToolUse hooks (Read, Bash, Grep, WebFetch, MCP), 5 zero-dependency Sunbeam MCP spotlight tools, auto-loaded context skill, read-only sunbeam-scout subagent, PreCompact evidence anchor, instant Sunbeam compaction, and automatic pre-resume transcript shaking.",
+  "version": "0.4.0",
+  "description": "Full-stack attention-trained context folding for Claude Code: native /plugin userConfig, live adaptive statusLine, zero-LLM-turn /sunbeam:* commands, interactive arrow-key /sunbeam:menu control center, mouse-enabled responsive curses TUI, 5 zero-dependency Sunbeam MCP spotlight tools, sunbeam-scout subagent, instant Sunbeam compaction, and automatic exit auto-shake.",
   "icon": ".claude-plugin/icon.png",
   "author": {
     "name": "Alexander Nicholson",
@@ -19,6 +19,36 @@
     "mcp",
     "hooks",
     "subagent",
-    "skill"
-  ]
+    "skill",
+    "statusline",
+    "tui"
+  ],
+  "userConfig": {
+    "server_url": {
+      "type": "string",
+      "title": "Sunbeam Server URL",
+      "description": "Base URL of your Sunbeam server or proxy (e.g. https://fold.example.org/sunbeam)"
+    },
+    "api_key": {
+      "type": "string",
+      "title": "Sunbeam API Key",
+      "description": "Optional Bearer API key (stored securely in system Keychain)",
+      "sensitive": true
+    },
+    "preset": {
+      "type": "string",
+      "title": "Folding Preset",
+      "description": "balanced (recall-first default), aggressive, light, or compaction-only"
+    },
+    "effort": {
+      "type": "string",
+      "title": "Model Depth Effort",
+      "description": "high (default), med, or low"
+    },
+    "shake_on_exit": {
+      "type": "boolean",
+      "title": "Auto-Shake on Exit",
+      "description": "Automatically fold older tool outputs on exit when context >= 80k tokens"
+    }
+  }
 }

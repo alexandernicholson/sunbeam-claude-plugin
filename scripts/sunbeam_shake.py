@@ -318,11 +318,18 @@ def _extract_active_chain(rows: list[dict[str, Any]]) -> tuple[list[int], int | 
     return chain, boundary_idx
 
 
-def _extract_usage_tokens(rows: list[dict[str, Any]]) -> int:
-    for r in reversed(rows):
+def _extract_usage_tokens(rows: list[dict[str, Any]], active_chain: list[int] | None = None) -> int:
+    """
+    Returns the latest non-sidechain assistant `message.usage` total tokens.
+    When `active_chain` is provided, scans ONLY rows in `active_chain` first so trailing
+    side-branch/sub-agent rows never mask the real active context window!
+    """
+    def _row_usage(r: dict[str, Any]) -> int:
+        if r.get("isSidechain"):
+            return 0
         msg = r.get("message") if isinstance(r.get("message"), dict) else None
         if not msg:
-            continue
+            return 0
         u = msg.get("usage")
         if isinstance(u, dict):
             try:
@@ -333,10 +340,59 @@ def _extract_usage_tokens(rows: list[dict[str, Any]]) -> int:
                     + int(u.get("output_tokens") or 0)
                 )
             except (TypeError, ValueError):
-                continue
+                return 0
             if tot > 0:
                 return tot
+        return 0
+
+    if active_chain:
+        for r_idx in reversed(active_chain):
+            tot = _row_usage(rows[r_idx])
+            if tot > 0:
+                return tot
+    for r in reversed(rows):
+        tot = _row_usage(r)
+        if tot > 0:
+            return tot
     return 0
+
+
+def _estimate_row_message_chars(row: dict[str, Any]) -> int:
+    """
+    Estimates actual LLM-visible characters in `row["message"]["content"]` ONLY.
+    Excludes duplicate on-disk `toolUseResult` blobs, `thinking` signatures, and JSON envelope keys
+    so post-compact token estimates are accurate rather than 2–10x inflated.
+    """
+    msg = row.get("message")
+    if not isinstance(msg, dict):
+        return 0
+    c = msg.get("content")
+    if isinstance(c, str):
+        return len(c)
+    if not isinstance(c, list):
+        return 0
+    total = 0
+    for blk in c:
+        if not isinstance(blk, dict):
+            continue
+        bt = blk.get("type")
+        if bt == "text" and isinstance(blk.get("text"), str):
+            total += len(blk["text"])
+        elif bt == "thinking" and isinstance(blk.get("thinking"), str):
+            total += len(blk["thinking"])
+        elif bt == "tool_use":
+            total += len(str(blk.get("name") or "")) + len(json.dumps(blk.get("input") or {}, ensure_ascii=False))
+        elif bt == "tool_result":
+            tc = blk.get("content")
+            if isinstance(tc, str):
+                total += len(tc)
+            elif isinstance(tc, list):
+                for sub in tc:
+                    if isinstance(sub, dict) and sub.get("type") == "text" and isinstance(sub.get("text"), str):
+                        total += len(sub["text"])
+                    elif isinstance(sub, dict) and sub.get("type") == "image":
+                        total += 4000  # ~1k tokens visual budget instead of raw base64 length
+    return total
 
 
 def _is_human_prompt_row(row: dict[str, Any]) -> str | None:
@@ -768,7 +824,7 @@ def shake_session(
         orig_bytes_initial, orig_id = _read_bytes_and_identity_nofollow(path)
         raw_lines, rows = _parse_jsonl_bytes_strict(orig_bytes_initial)
         active_chain, _ = _extract_active_chain(rows)
-        active_tokens = _extract_usage_tokens(rows)
+        active_tokens = _extract_usage_tokens(rows, active_chain=active_chain)
 
         cands, active_goal = _collect_shake_candidates(
             rows,
@@ -1155,7 +1211,9 @@ def compact_session(
     if not active_chain:
         raise ValueError("Session transcript contains no active conversation turns.")
 
-    pre_tokens = _extract_usage_tokens(rows) or max(1, path.stat().st_size // 4)
+    chain_msg_tokens = max(1, sum(_estimate_row_message_chars(rows[i]) for i in active_chain) // 4)
+    usage_tokens = _extract_usage_tokens(rows, active_chain=active_chain)
+    pre_tokens = max(usage_tokens, chain_msg_tokens)
     doc_text, latest_goal, touched_files, tail_chain, actual_keep = _extract_active_transcript_for_compact(
         rows, active_chain, eff_keep, summary_cap=max(max_chars, 24000)
     )
@@ -1285,9 +1343,7 @@ def compact_session(
         "version": meta.get("version", "2.1.356"),
     }
 
-    tail_chars = 0
-    for r_idx in tail_chain:
-        tail_chars += len(json.dumps(rows[r_idx], ensure_ascii=False))
+    tail_chars = sum(_estimate_row_message_chars(rows[r_idx]) for r_idx in tail_chain)
     post_tokens = max(200, (len(summary_text) + tail_chars) // 4)
     elapsed_ms = int(round((time.monotonic() - t_start) * 1000.0))
 

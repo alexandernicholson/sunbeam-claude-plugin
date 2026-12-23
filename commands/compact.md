@@ -1,6 +1,7 @@
 ---
-description: Instant 1–3s Sunbeam compaction — creates a lean resumable session fork preserving recent turns verbatim
+description: Instant Sunbeam compaction — creates a lean resumable session fork (runs locally with zero LLM tokens)
 argument-hint: "[--keep-turns N | --budget 0.18 | --query <focus> | --keep-history | <session-uuid>]"
+disable-model-invocation: true
 allowed-tools: Bash
 ---
 

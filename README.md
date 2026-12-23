@@ -1,13 +1,19 @@
-# Sunbeam Claude Code Plugin (`v0.3.1`)
+# Sunbeam Claude Code Plugin (`v0.4.0`)
 
-Full-stack, zero-dependency, attention-trained context folding for **Claude Code** via a live `sunbeam-server` (`/v1/fold` & `/v1/spotlight`).
+Full-stack, zero-dependency, attention-trained context folding and native Claude Code UI via a live `sunbeam-server` (`/v1/fold` & `/v1/spotlight`).
 
 Works **hands-free out of the box** with recall-first flagship defaults (**`balanced`** preset):
-1. **Active MCP Spotlight Tools (`.mcp.json`):** 5 zero-dependency stdlib MCP tools (`sunbeam_focus_file`, `sunbeam_ask_many`, `sunbeam_search_repo`, `sunbeam_focus_log`, `sunbeam_shake_session`) that keep raw files out of context and reuse Sunbeam's Prefix-KV cache across follow-up queries.
-2. **Auto-Loaded Skill + Read-Only Scout Subagent:** `skills/sunbeam-context/SKILL.md` guides Claude automatically to use Sunbeam tools first and narrow `Read(offset, limit)` before edits; `agents/sunbeam-scout.md` isolates open-ended repo exploration and log triage in a dedicated read-only subagent.
-3. **Adaptive `PostToolUse` Folding (`Read`, `Bash`, `Grep`, `WebFetch`, external `mcp__*`):** Shrinks verbose outputs by **75–85%** using live-turn assistant intent, preserves enclosing AST signatures and **100% upstream Anthropic prompt-cache hits**, bypasses explicit narrow `Read(offset, limit)` zoom-ins, and strictly excludes Sunbeam's own MCP tools.
-4. **Compaction Anchor + Instant Sunbeam Compact (`/sunbeam:compact`):** Anchors verbatim evidence across `/compact` (`PreCompact` → `SessionStart[compact]`), or creates an instant **1–3 second** compacted session fork (`compact_boundary` + `isCompactSummary` + preserved recent turns) without waiting for an LLM summary.
-5. **Automatic Pre-Resume Transcript Shaking (`SessionEnd` + `/sunbeam:shake` + `/sunbeam:restore`):** When a large session (`≥80k` tokens) exits, a detached background worker safely folds bulky historical `tool_result` outputs (keeping recent turns, human prompts, assistant messages, cryptographic `thinking` signatures, and `Edit`/`Write` diffs 100% verbatim) with an automatic SHA-256-verified `.jsonl.gz` undo backup so your next `claude --resume` starts lean automatically.
+1. **Native Claude Code UI & Zero-LLM Controls:**
+   - **Native `/plugin` `userConfig`:** Configure Server URL, Preset, Effort, Exit-Shake, and **Keychain-backed** `api_key` right inside Claude Code's `/plugin` settings screen.
+   - **Zero-LLM `/sunbeam:*` Commands:** `/sunbeam:status`, `/sunbeam:compact`, `/sunbeam:shake`, `/sunbeam:config`, `/sunbeam:restore`, and `/sunbeam:statusline` execute **locally in `UserPromptSubmit`** with **0 LLM turns, $0 cost, and 0 context tokens spent** — even when your context window is 100% full.
+   - **Interactive Arrow-Key & Mouse Menu (`/sunbeam:menu`):** Single native `AskUserQuestion` control center inside Claude Code.
+   - **Live Responsive `statusLine` (`/sunbeam:statusline install`):** Always-on color footer (`☀ balanced -89% · 122k saved`) that adapts to narrow/medium/wide panes and chains cleanly with existing statusLines (e.g. Starship).
+   - **Mouse-Enabled Terminal TUI (`sunbeam_cli.py ui`):** Pure-stdlib `curses` dashboard with click & scroll-wheel support, live `KEY_RESIZE` responsiveness (`40×12` to ultrawide), and light/dark theme colors (`NO_COLOR` compliant).
+2. **Active MCP Spotlight Tools (`.mcp.json`):** 5 zero-dependency stdlib MCP tools (`sunbeam_focus_file`, `sunbeam_ask_many`, `sunbeam_search_repo`, `sunbeam_focus_log`, `sunbeam_shake_session`) that keep raw files out of context and reuse Sunbeam's Prefix-KV cache across follow-up queries.
+3. **Auto-Loaded Skill + Read-Only Scout Subagent:** `skills/sunbeam-context/SKILL.md` guides Claude automatically to use Sunbeam tools first and narrow `Read(offset, limit)` before edits; `agents/sunbeam-scout.md` isolates open-ended repo exploration and log triage in a dedicated read-only subagent.
+4. **Adaptive `PostToolUse` Folding (`Read`, `Bash`, `Grep`, `WebFetch`, external `mcp__*`):** Shrinks verbose outputs by **75–85%** using live-turn assistant intent, preserves enclosing AST signatures and **100% upstream Anthropic prompt-cache hits**, bypasses explicit narrow `Read(offset, limit)` zoom-ins, and strictly excludes Sunbeam's own MCP tools.
+5. **Compaction Anchor + Instant Sunbeam Compact (`/sunbeam:compact`):** Anchors verbatim evidence across `/compact` (`PreCompact` → `SessionStart[compact]`), or creates an instant compacted session fork (`compact_boundary` + `isCompactSummary` + preserved recent turns) without waiting for an LLM summary.
+6. **Automatic Pre-Resume Transcript Shaking (`SessionEnd` + `/sunbeam:shake` + `/sunbeam:restore`):** When a large session (`≥80k` tokens) exits, a detached background worker safely folds bulky historical `tool_result` outputs (keeping recent turns, human prompts, assistant messages, cryptographic `thinking` signatures, and `Edit`/`Write` diffs 100% verbatim) with an automatic SHA-256-verified `.jsonl.gz` undo backup so your next `claude --resume` starts lean automatically.
 
 ---
 
@@ -18,7 +24,7 @@ Works **hands-free out of the box** with recall-first flagship defaults (**`bala
 claude plugin marketplace add alexandernicholson/sunbeam-claude-plugin
 claude plugin install sunbeam@sunbeam-marketplace
 ```
-For an existing installation, refresh the marketplace and update to **0.3.1**:
+For an existing installation, refresh the marketplace and update to **0.4.0**:
 ```bash
 claude plugin marketplace update sunbeam-marketplace
 claude plugin update sunbeam@sunbeam-marketplace
@@ -81,14 +87,17 @@ Claude also gets the read-only **`sunbeam-scout`** subagent (`agents/sunbeam-sco
 
 ## Slash Commands & CLI
 
-| Command | Description |
-|---|---|
-| `/sunbeam:status` | Live 80-col dashboard (server health, active profile, MCP/Scout status, combined Hook + MCP + Shake savings) |
-| `/sunbeam:config` | View & edit persistent settings or switch presets (`balanced`, `aggressive`, `light`, `compaction-only`) |
-| `/sunbeam:compact` | Instant **1–3s** Sunbeam compaction fork (`compact_boundary` + verbatim evidence + last turns intact) |
-| `/sunbeam:shake` | Estimate reclaimable tokens (`--estimate`) or shake bulky historical tool outputs into a lean fork |
-| `/sunbeam:restore` | List or restore SHA-256-verified `.jsonl.gz` backups created before automatic exit-shakes |
-| `/sunbeam:fold <file> <query>` | Fold any file on demand |
+| Command | Execution | Description |
+|---|---|---|
+| `/sunbeam:menu` | Native `AskUserQuestion` | Interactive arrow-key & mouse control center inside Claude Code |
+| `/sunbeam:status` | **Zero-LLM local** | Live responsive status dashboard (server health, profile, combined savings) |
+| `/sunbeam:compact` | **Zero-LLM local** | Instant Sunbeam compaction fork (`compact_boundary` + verbatim evidence + last turns) |
+| `/sunbeam:shake` | **Zero-LLM local** | Estimate reclaimable tokens (`--estimate`) or shake older tool outputs into a lean fork |
+| `/sunbeam:config` | **Zero-LLM local** | View & edit persistent settings or switch presets (`balanced`, `aggressive`, `light`, `compaction-only`) |
+| `/sunbeam:statusline` | **Zero-LLM local** | Install, uninstall, or preview the live responsive Claude Code footer bar |
+| `/sunbeam:restore` | **Zero-LLM local** | List or restore SHA-256-verified `.jsonl.gz` backups from automatic exit-shakes |
+| `/sunbeam:fold <file> <query>` | Local CLI | Fold any file on demand |
+| `python3 scripts/sunbeam_cli.py ui` | Full TTY TUI | Mouse-enabled, responsive `curses` dashboard (`1-4`/click tabs, live toggles, backups) |
 
 ### Pre-Resume Terminal Wrapper
 Shrink any large saved session **before** Claude Code loads it into memory:

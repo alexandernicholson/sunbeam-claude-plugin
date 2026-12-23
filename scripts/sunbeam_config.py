@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
-VERSION = "0.3.1"
+VERSION = "0.4.0"
 USER_AGENT = f"sunbeam-claude-plugin/{VERSION}"
 
 CONFIG_DIR = Path.home() / ".config" / "sunbeam-claude-plugin"
@@ -181,6 +181,13 @@ KEY_ALIASES: dict[str, str] = {
     "debug": "debug",
 }
 
+PLUGIN_OPTION_MAP: list[tuple[str, str]] = [
+    ("CLAUDE_PLUGIN_OPTION_SERVER_URL", "url"),
+    ("CLAUDE_PLUGIN_OPTION_API_KEY", "api_key"),
+    ("CLAUDE_PLUGIN_OPTION_EFFORT", "effort"),
+    ("CLAUDE_PLUGIN_OPTION_SHAKE_ON_EXIT", "shake_on_exit"),
+]
+
 ENV_MAP: list[tuple[str, str]] = [
     ("SUNBEAM_URL", "url"),
     ("SUNBEAM_API_KEY", "api_key"),
@@ -208,6 +215,11 @@ ENV_MAP: list[tuple[str, str]] = [
 ]
 
 
+_PLUGIN_PLACEHOLDER_RE = re.compile(r"^\$\{user_config\.[A-Za-z0-9_]+\}$")
+
+
+def _is_unexpanded_placeholder(raw: str) -> bool:
+    return bool(_PLUGIN_PLACEHOLDER_RE.fullmatch(raw.strip()))
 def _config_path() -> Path:
     override = os.environ.get("SUNBEAM_CONFIG_PATH", "").strip()
     return Path(override) if override else CONFIG_FILE
@@ -351,7 +363,7 @@ def coerce_value(key: str, raw: Any) -> Any:
         return normalize_base_url(str(raw))
     if key == "api_key":
         s = str(raw).strip()
-        return "" if s.lower() in ("none", "clear", "unset") else s
+        return "" if s.lower() in ("none", "clear", "unset") else validate_api_key(s)
     if key in ("enabled", "compact_anchor", "shake_on_exit", "debug"):
         return parse_bool(raw)
     if key == "effort":
@@ -448,8 +460,9 @@ def load_saved_config() -> dict[str, Any]:
     try:
         raw_text = _read_config_file_secure(p)
     except ValueError:
-        # Fail closed on unreadable/symlinked config: never route to a fallback host.
+        # Fail closed on unreadable/symlinked config: never route to a fallback host or leak saved key.
         cfg["url"] = ""
+        cfg["api_key"] = ""
         cfg["preset"] = detect_preset(cfg)
         return cfg
 
@@ -459,6 +472,7 @@ def load_saved_config() -> dict[str, Any]:
         except Exception:
             # Corrupt JSON must not silently route documents to default loopback.
             cfg["url"] = ""
+            cfg["api_key"] = ""
             cfg["preset"] = detect_preset(cfg)
             return cfg
         if isinstance(raw, dict):
@@ -471,8 +485,12 @@ def load_saved_config() -> dict[str, Any]:
                     except (ValueError, TypeError):
                         if k == "url":
                             cfg[k] = ""
+                            cfg["api_key"] = ""
         else:
             cfg["url"] = ""
+            cfg["api_key"] = ""
+    if not cfg.get("url"):
+        cfg["api_key"] = ""
     cfg["preset"] = detect_preset(cfg)
     return cfg
 
@@ -495,10 +513,16 @@ def save_config(cfg: dict[str, Any]) -> Path:
     try:
         os.chmod(tmp, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = -1
             json.dump(cfg, f, indent=2)
             f.write("\n")
         os.replace(tmp, p)
     except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             tmp.unlink(missing_ok=True)
         except OSError:
@@ -555,11 +579,43 @@ def reset_config(keep_url: bool = True) -> dict[str, Any]:
 def load_effective_config() -> tuple[dict[str, Any], dict[str, str]]:
     """
     Returns `(effective_config, env_overrides)` where `env_overrides` maps each
-    config key overridden by an environment variable to that env var's name.
+    config key overridden by an environment variable or Claude Code `/plugin`
+    `userConfig` option (`CLAUDE_PLUGIN_OPTION_*`) to its source name.
+
+    Priority (highest to lowest):
+      1. `SUNBEAM_*` environment variables
+      2. Claude Code native `/plugin` `userConfig` (`CLAUDE_PLUGIN_OPTION_*`)
+      3. Persistent `~/.config/sunbeam-claude-plugin/config.json`
+      4. Flagship `balanced` defaults
     """
     cfg = load_saved_config()
     overrides: dict[str, str] = {}
 
+    # 2. Apply native Claude Code `/plugin` userConfig options if explicitly populated
+    raw_opt_preset = (os.environ.get("CLAUDE_PLUGIN_OPTION_PRESET") or "").strip().lower()
+    if raw_opt_preset and raw_opt_preset in PRESETS and not _is_unexpanded_placeholder(raw_opt_preset):
+        for pk, pv in PRESETS[raw_opt_preset].items():
+            if pk != "description":
+                cfg[pk] = list(pv) if isinstance(pv, list) else pv
+                overrides[pk] = "plugin:preset"
+        overrides["preset"] = "plugin:preset"
+
+    for opt_name, key in PLUGIN_OPTION_MAP:
+        raw = os.environ.get(opt_name)
+        if raw is None or not raw.strip() or _is_unexpanded_placeholder(raw):
+            continue
+        try:
+            value = coerce_value(key, raw)
+        except ValueError:
+            if key != "url":
+                continue
+            value = ""
+        if key == "url" and value != cfg["url"]:
+            cfg["api_key"] = ""
+        cfg[key] = value
+        overrides[key] = f"plugin:{key}"
+
+    # 1. Apply explicit SUNBEAM_* environment variables (highest priority)
     if os.environ.get("SUNBEAM_DISABLED", "").strip():
         try:
             if parse_bool(os.environ["SUNBEAM_DISABLED"]):

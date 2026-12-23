@@ -1,6 +1,7 @@
 ---
-description: Estimate reclaimable tokens or shake bulky historical tool outputs into a lean resumable session fork
+description: Estimate reclaimable tokens or shake bulky historical tool outputs into a lean fork (runs locally with zero LLM tokens)
 argument-hint: "[--estimate | --keep-turns N | --budget 0.22 | --query <focus> | <session-uuid>]"
+disable-model-invocation: true
 allowed-tools: Bash
 ---
 

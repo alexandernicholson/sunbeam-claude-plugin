@@ -1,6 +1,7 @@
 ---
-description: List or restore SHA-256-verified backups saved before automatic in-place exit shakes
+description: List or restore SHA-256-verified backups saved before automatic exit shakes (runs locally with zero LLM tokens)
 argument-hint: "[--list | <session-uuid>]"
+disable-model-invocation: true
 allowed-tools: Bash
 ---
 

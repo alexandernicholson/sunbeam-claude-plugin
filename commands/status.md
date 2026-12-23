@@ -1,5 +1,6 @@
 ---
-description: Show Sunbeam live status dashboard (server health, active profile, MCP/Scout status, and combined token savings)
+description: Show Sunbeam live status dashboard (runs locally with zero LLM tokens)
+disable-model-invocation: true
 allowed-tools: Bash
 ---
 

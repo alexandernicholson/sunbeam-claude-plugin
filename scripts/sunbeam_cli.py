@@ -1,19 +1,17 @@
 #!/usr/bin/env python3
 """
-Sunbeam Claude Code Plugin — Aesthetic, Human-Focused CLI & Dashboard (pure Python 3 stdlib).
+Sunbeam Claude Code Plugin — Responsive, Color-Aware CLI & Dashboard (pure Python 3 stdlib).
 
 Commands:
   sunbeam_cli.py status                           Show live dashboard (health, config, savings)
-  sunbeam_cli.py config                           Show clean config panel & quick actions
-  sunbeam_cli.py config preset <name>             Switch preset (balanced|aggressive|light|compaction-only)
-  sunbeam_cli.py config set <key> <value>         Update any setting persistently
-  sunbeam_cli.py config on | off                  Toggle Sunbeam folding instantly
-  sunbeam_cli.py config reset                     Restore flagship defaults (preserves URL/key)
+  sunbeam_cli.py config [...]                     Show/edit settings, switch presets, on|off|reset
+  sunbeam_cli.py ui                               Launch mouse-enabled, responsive curses TUI
+  sunbeam_cli.py statusline [install|uninstall|preview]  Manage live Claude Code statusLine
   sunbeam_cli.py setup                            Interactive 4-step terminal setup wizard
   sunbeam_cli.py fold <file> <query>              Fold any file on demand
   sunbeam_cli.py shake [session] [options]        Estimate or shake bulky historical tool outputs
-  sunbeam_cli.py compact [session] [options]      Instant 1–3s Sunbeam compaction fork
-  sunbeam_cli.py resume [session] [options]       Shrink a saved session before launching `claude --resume`
+  sunbeam_cli.py compact [session] [options]      Instant Sunbeam compaction fork
+  sunbeam_cli.py resume [session] [options]       Shrink a saved session before `claude --resume`
   sunbeam_cli.py restore [session|--list]         List or restore SHA-256-verified shake backups
 """
 from __future__ import annotations
@@ -25,7 +23,6 @@ import shutil
 import stat
 import statistics
 import sys
-import textwrap
 import time
 import unicodedata
 import urllib.error
@@ -48,12 +45,15 @@ from sunbeam_client import (  # noqa: E402
     read_secure,
     record_stat,
     request_error,
+    strip_ansi,
     strip_control,
 )
 from sunbeam_config import (  # noqa: E402
     CONFIG_FILE,
+    KEY_ALIASES,
     PRESETS,
     VERSION,
+    _config_path,
     apply_preset,
     coerce_value,
     detect_preset,
@@ -73,11 +73,87 @@ from sunbeam_shake import (  # noqa: E402
     restore_session,
     shake_session,
 )
+from sunbeam_statusline import (  # noqa: E402
+    install_statusline,
+    render_sunbeam_segment,
+    uninstall_statusline,
+)
 
-W = 80
-LABEL_W = 18
 MAX_PROBE_BYTES = 256 * 1024
 MAX_FOLD_FILE_BYTES = 4 * 1024 * 1024
+
+
+def _safe_int(v: Any, default: int = 0) -> int:
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_float(v: Any, default: float = 0.0) -> float:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def get_panel_width(explicit: int | None = None) -> int:
+    """Computes responsive box width (48..104 cols), defaulting to 70 when non-TTY (fits indented 80-col CC panes)."""
+    if explicit is not None:
+        return max(48, min(104, int(explicit)))
+    raw_sw = os.environ.get("SUNBEAM_WIDTH", "").strip()
+    if raw_sw:
+        try:
+            v = int(raw_sw)
+            if v >= 40:
+                return max(48, min(104, v))
+        except ValueError:
+            pass
+    raw_cols = os.environ.get("COLUMNS", "").strip()
+    if raw_cols:
+        try:
+            v = int(raw_cols)
+            if v >= 40:
+                return max(48, min(104, v - 2))
+        except ValueError:
+            pass
+    try:
+        if sys.stdout.isatty():
+            cols = shutil.get_terminal_size((80, 24)).columns
+            return max(48, min(104, cols - 2))
+    except OSError:
+        pass
+    return 70
+
+
+def _use_color(color_mode: str = "auto") -> bool:
+    if color_mode == "always":
+        return True
+    if color_mode == "never" or os.environ.get("NO_COLOR"):
+        return False
+    if os.environ.get("TERM", "").lower() == "dumb":
+        return False
+    fc = os.environ.get("FORCE_COLOR", "").strip().lower()
+    if fc:
+        return fc not in ("0", "false", "no", "off")
+    try:
+        return sys.stdout.isatty()
+    except OSError:
+        return False
+
+
+def _palette(colored: bool) -> dict[str, str]:
+    if not colored:
+        return {k: "" for k in ("amber", "green", "red", "cyan", "dim", "bold", "rst")}
+    return {
+        "amber": "\033[1;33m",
+        "green": "\033[1;32m",
+        "red": "\033[1;31m",
+        "cyan": "\033[36m",
+        "dim": "\033[2m",
+        "bold": "\033[1m",
+        "rst": "\033[0m",
+    }
 
 
 def _char_width(ch: str) -> int:
@@ -87,15 +163,18 @@ def _char_width(ch: str) -> int:
 
 
 def _disp_width(s: str) -> int:
-    return sum(_char_width(ch) for ch in s)
+    return sum(_char_width(ch) for ch in strip_ansi(s))
 
 
 def _truncate_disp(s: str, max_w: int) -> str:
-    if _disp_width(s) <= max_w:
-        return s
+    clean = strip_control(s)
+    if sum(_char_width(ch) for ch in clean) <= max_w:
+        return clean
+    if max_w <= 1:
+        return "…" if max_w == 1 else ""
     out: list[str] = []
     cur = 0
-    for ch in s:
+    for ch in clean:
         cw = _char_width(ch)
         if cur + cw + 1 > max_w:
             break
@@ -104,7 +183,55 @@ def _truncate_disp(s: str, max_w: int) -> str:
     return "".join(out) + "…"
 
 
-def _bar(frac: float, width: int = 16) -> str:
+def _wrap_disp(s: str, max_w: int) -> list[str]:
+    """Display-width-aware word/char wrapper (handles CJK, emoji, and long UUIDs with zero overflow)."""
+    clean = strip_control(s).strip()
+    if not clean:
+        return [""]
+    if max_w < 4:
+        return [_truncate_disp(clean, max(1, max_w))]
+    lines: list[str] = []
+    cur = ""
+    cur_w = 0
+
+    for word in clean.split(" "):
+        ww = _disp_width(word)
+        if not cur:
+            if ww <= max_w:
+                cur, cur_w = word, ww
+                continue
+        elif cur_w + 1 + ww <= max_w:
+            cur = f"{cur} {word}"
+            cur_w += 1 + ww
+            continue
+        else:
+            lines.append(cur)
+            cur, cur_w = "", 0
+            if ww <= max_w:
+                cur, cur_w = word, ww
+                continue
+
+        # Single word exceeds `max_w`: split cleanly on character display-width boundaries
+        chunk: list[str] = []
+        cw_acc = 0
+        for ch in word:
+            cw = _char_width(ch)
+            if chunk and cw_acc + cw > max_w:
+                lines.append("".join(chunk))
+                chunk = [ch]
+                cw_acc = cw
+            else:
+                chunk.append(ch)
+                cw_acc += cw
+        cur = "".join(chunk)
+        cur_w = cw_acc
+
+    if cur or not lines:
+        lines.append(cur)
+    return lines
+
+
+def _bar(frac: float, width: int = 14) -> str:
     f = max(0.0, min(1.0, frac))
     filled = int(round(f * width))
     return "█" * filled + "░" * (width - filled)
@@ -126,45 +253,86 @@ def _mask_key(k: str) -> str:
     return "set (hidden)" if k else "none"
 
 
-def _box_top(title: str, badge: str = "") -> str:
-    left = f"╭─ ☀ {title} "
-    right = f" {badge} ─╮" if badge else "─╮"
-    fill = max(1, W - _disp_width(left) - _disp_width(right))
-    return f"{left}{'─' * fill}{right}"
+class _Box:
+    """Responsive, ANSI-safe rounded box renderer (auto-adapts cleanly across 48..104 columns)."""
 
+    def __init__(self, width: int | None = None, *, color_mode: str = "auto"):
+        self.w = get_panel_width(width)
+        self.label_w = 13 if self.w < 60 else (16 if self.w < 72 else 18)
+        self.c = _palette(_use_color(color_mode))
 
-def _box_mid(title: str = "") -> str:
-    if not title:
-        return f"├{'─' * (W - 2)}┤"
-    left = f"├─ {title} "
-    fill = max(1, W - _disp_width(left) - 1)
-    return f"{left}{'─' * fill}┤"
+    def top(self, title: str, badge: str = "", badge_color: str = "green") -> str:
+        c = self.c
+        t_clean = strip_control(title)
+        b_clean = strip_control(badge)
+        # Guarantee exact width even at narrow 48-col terminals with long title + badge
+        if b_clean:
+            overhead = 11  # "╭─ ☀ " (5) + " " (1) + min 1 fill (1) + " " (1) + " ─╮" (3)
+            max_content = max(8, self.w - overhead)
+            if _disp_width(t_clean) + _disp_width(b_clean) > max_content:
+                max_b = min(_disp_width(b_clean), max(6, max_content // 3))
+                b_clean = _truncate_disp(b_clean, max_b)
+                max_t = max(4, max_content - _disp_width(b_clean))
+                t_clean = _truncate_disp(t_clean, max_t)
+            left_plain = f"╭─ ☀ {t_clean} "
+            right_plain = f" {b_clean} ─╮"
+            fill = max(1, self.w - _disp_width(left_plain) - _disp_width(right_plain))
+            bc = c.get(badge_color, "")
+            return (
+                f"{c['dim']}╭─ {c['rst']}{c['amber']}☀ {t_clean}{c['rst']} "
+                f"{c['dim']}{'─' * fill}{c['rst']} {bc}{b_clean}{c['rst']}{c['dim']} ─╮{c['rst']}"
+            )
+        max_t = max(4, self.w - 8)
+        t_clean = _truncate_disp(t_clean, max_t)
+        left_plain = f"╭─ ☀ {t_clean} "
+        fill = max(1, self.w - _disp_width(left_plain) - 2)
+        return f"{c['dim']}╭─ {c['rst']}{c['amber']}☀ {t_clean}{c['rst']} {c['dim']}{'─' * fill}─╮{c['rst']}"
 
+    def mid(self, title: str = "") -> str:
+        c = self.c
+        if not title:
+            return f"{c['dim']}├{'─' * (self.w - 2)}┤{c['rst']}"
+        t_clean = _truncate_disp(title, max(4, self.w - 7))
+        left_plain = f"├─ {t_clean} "
+        fill = max(1, self.w - _disp_width(left_plain) - 1)
+        return f"{c['dim']}├─ {c['rst']}{c['bold']}{t_clean}{c['rst']}{c['dim']} {'─' * fill}┤{c['rst']}"
 
-def _box_row(label: str, value: str, label_w: int = LABEL_W) -> str:
-    inner = _truncate_disp(f"  {label:<{label_w}} {value}", W - 3)
-    pad = max(0, (W - 2) - _disp_width(inner))
-    return f"│{inner}{' ' * pad}│"
+    def row(self, label: str, value: str, *, val_color: str = "") -> str:
+        c = self.c
+        lbl_clean = _truncate_disp(label, self.label_w)
+        lbl = lbl_clean + " " * max(0, self.label_w - _disp_width(lbl_clean))
+        val_max = max(10, (self.w - 3) - 2 - self.label_w - 1)
+        v_trunc = _truncate_disp(value, val_max)
+        vis_len = 2 + _disp_width(lbl) + 1 + _disp_width(v_trunc)
+        pad = max(0, (self.w - 2) - vis_len)
+        vc = c.get(val_color, "") if val_color else ""
+        ve = c["rst"] if vc else ""
+        return f"{c['dim']}│{c['rst']}  {c['dim']}{lbl}{c['rst']} {vc}{v_trunc}{ve}{' ' * pad}{c['dim']}│{c['rst']}"
 
+    def row_wrap(self, label: str, value: str, *, val_color: str = "") -> list[str]:
+        val_w = max(10, (self.w - 3) - 2 - self.label_w - 1)
+        wrapped = _wrap_disp(value, val_w)
+        rows = [self.row(label, wrapped[0], val_color=val_color)]
+        for cont in wrapped[1:]:
+            rows.append(self.row("", cont, val_color=val_color))
+        return rows
 
-def _box_row_wrap(label: str, value: str, label_w: int = LABEL_W) -> list[str]:
-    """Wraps long diagnostics across multiple aligned box rows so errors are never truncated."""
-    val_w = max(20, (W - 3) - 2 - label_w - 1)
-    wrapped = textwrap.wrap(value, width=val_w) or [""]
-    rows = [_box_row(label, wrapped[0], label_w=label_w)]
-    for cont in wrapped[1:]:
-        rows.append(_box_row("", cont, label_w=label_w))
-    return rows
+    def line(self, text: str, *, color: str = "") -> str:
+        c = self.c
+        max_t = max(8, (self.w - 3) - 2)
+        t = _truncate_disp(text, max_t)
+        pad = max(0, (self.w - 2) - 2 - _disp_width(t))
+        col = c.get(color, "") if color else ""
+        end = c["rst"] if col else ""
+        return f"{c['dim']}│{c['rst']}  {col}{t}{end}{' ' * pad}{c['dim']}│{c['rst']}"
 
+    def line_wrap(self, text: str, *, color: str = "") -> list[str]:
+        max_t = max(8, (self.w - 3) - 2)
+        return [self.line(part, color=color) for part in _wrap_disp(text, max_t)]
 
-def _box_line(text: str) -> str:
-    inner = _truncate_disp(f"  {text}", W - 3)
-    pad = max(0, (W - 2) - _disp_width(inner))
-    return f"│{inner}{' ' * pad}│"
-
-
-def _box_bot() -> str:
-    return f"╰{'─' * (W - 2)}╯"
+    def bot(self) -> str:
+        c = self.c
+        return f"{c['dim']}╰{'─' * (self.w - 2)}╯{c['rst']}"
 
 
 def _probe_server(
@@ -177,7 +345,6 @@ def _probe_server(
         return None, None, str(exc)
 
     if api_key:
-        # A no-body authenticated GET verifies access without submitting inference.
         req = urllib.request.Request(f"{base}/v1/fold", headers=headers, method="GET")
         try:
             with _HTTP_OPENER.open(req, timeout=timeout) as response:
@@ -232,8 +399,8 @@ def _load_local_stats() -> list[dict[str, Any]]:
     return rows
 
 
-def _load_last_shake() -> dict[str, Any] | None:
-    raw = read_secure(STATE_DIR / f"last_shake_{cwd_hash(os.getcwd())}.json")
+def _load_last_shake(cwd: str = "") -> dict[str, Any] | None:
+    raw = read_secure(STATE_DIR / f"last_shake_{cwd_hash(cwd or os.getcwd())}.json")
     if not raw:
         return None
     try:
@@ -243,70 +410,72 @@ def _load_last_shake() -> dict[str, Any] | None:
         return None
 
 
-def cmd_status() -> int:
+def render_status(*, width: int | None = None, color_mode: str = "auto", cwd: str = "") -> tuple[str, int]:
     cfg, overrides = load_effective_config()
     health, metrics, err = _probe_config(cfg)
     enabled = bool(cfg["enabled"])
     badge = "● ACTIVE" if (enabled and health) else ("○ PAUSED" if not enabled else "✕ OFFLINE")
+    badge_color = "green" if (enabled and health) else ("amber" if not enabled else "red")
 
-    lines = [_box_top(f"Sunbeam Status v{VERSION}", badge)]
+    b = _Box(width, color_mode=color_mode)
+    lines = [b.top(f"Sunbeam Status v{VERSION}", badge, badge_color=badge_color)]
     if health:
-        lines.append(_box_row("Server", f"● Online · {cfg['url']}"))
+        lines.extend(b.row_wrap("Server", f"● Online · {cfg['url']}", val_color="green"))
         if health.get("authenticated"):
-            lines.append(_box_row("Authentication", "Bearer · GET /v1/fold · HTTP 204"))
+            lines.append(b.row("Authentication", "Bearer · GET /v1/fold · HTTP 204"))
         else:
             raw_depths = health.get("exit_depths")
             depths = ",".join(f"L{int(d)}" for d in raw_depths if isinstance(d, int)) if isinstance(raw_depths, list) else "?"
             model_s = strip_control(str(health.get("model") or "unknown"))[:32]
             backend_s = strip_control(str(health.get("backend") or "?"))[:16]
-            lines.append(_box_row("Model", f"{model_s} ({backend_s}, {depths})"))
+            lines.extend(b.row_wrap("Model", f"{model_s} ({backend_s}, {depths})"))
     else:
-        lines.append(_box_row("Server", f"✕ Check failed · {cfg['url']}"))
-        lines.extend(_box_row_wrap("Error", err))
+        lines.extend(b.row_wrap("Server", f"✕ Check failed · {cfg['url']}", val_color="red"))
+        lines.extend(b.row_wrap("Error", err, val_color="red"))
 
     if isinstance(metrics, dict):
-        req_n = int(metrics.get("total_requests") or 0)
-        q_n = int(metrics.get("total_queries") or 0)
-        tok_in = int(metrics.get("total_tokens_in") or 0)
-        tok_c = int(metrics.get("total_cached_tokens") or 0)
+        req_n = _safe_int(metrics.get("total_requests"), 0)
+        q_n = _safe_int(metrics.get("total_queries"), 0)
+        tok_in = _safe_int(metrics.get("total_tokens_in"), 0)
+        tok_c = _safe_int(metrics.get("total_cached_tokens"), 0)
         c_pct = (100.0 * tok_c / tok_in) if tok_in > 0 else 0.0
-        avg_ms = float(metrics.get("avg_latency_ms") or 0.0)
-        lines.append(_box_row("Server Traffic", f"{req_n} req · {q_n} q · {_fmt_tok(tok_in)} tok ({c_pct:.0f}% cached)"))
-        lines.append(_box_row("Server Latency", f"{avg_ms:.0f} ms avg · {int(metrics.get('total_errors') or 0)} errors"))
+        avg_ms = _safe_float(metrics.get("avg_latency_ms"), 0.0)
+        lines.extend(b.row_wrap("Server Traffic", f"{req_n} req · {q_n} q · {_fmt_tok(tok_in)} tok ({c_pct:.0f}% cached)"))
+        lines.append(b.row("Server Latency", f"{avg_ms:.0f} ms avg · {_safe_int(metrics.get('total_errors'), 0)} errors"))
 
-    lines.append(_box_mid("Active Profile"))
-    mode_tag = f"{cfg['preset']}" + (" (env overrides active)" if overrides else "")
-    lines.append(_box_row("Preset", mode_tag))
+    lines.append(b.mid("Active Profile"))
+    mode_tag = f"{cfg['preset']}" + (" (overrides active)" if overrides else "")
+    lines.append(b.row("Preset", mode_tag))
     if cfg["tools"]:
         tools_s = ", ".join(cfg["tools"])
-        lines.append(_box_row("Live Folding", f"{_fmt_pct(cfg['budget'])} · ≥{cfg['min_lines']} ln · {tools_s}"))
+        lines.extend(b.row_wrap("Live Folding", f"{_fmt_pct(cfg['budget'])} · ≥{cfg['min_lines']} ln · {tools_s}"))
     else:
-        lines.append(_box_row("Live Folding", "off (compaction anchor only)"))
+        lines.append(b.row("Live Folding", "off (compaction anchor only)"))
     if cfg["high_context_tokens"] and cfg["tools"]:
-        lines.append(
-            _box_row(
+        lines.extend(
+            b.row_wrap(
                 "Adaptive Pressure",
                 f"≥{_fmt_tok(cfg['high_context_tokens'])} tok → {_fmt_pct(cfg['high_context_budget'])} (≥{cfg['high_context_min_lines']} ln)",
             )
         )
     else:
-        lines.append(_box_row("Adaptive Pressure", "off"))
+        lines.append(b.row("Adaptive Pressure", "off"))
     anchor_s = (
         f"● On · {_fmt_pct(cfg['compact_budget'])} (≤{_fmt_tok(cfg['compact_max_chars'])} chars, keep {cfg['compact_keep_recent_turns']} turns)"
         if cfg["compact_anchor"]
         else "○ Off"
     )
-    lines.append(_box_row("Compact Anchor", anchor_s))
+    lines.extend(b.row_wrap("Compact Anchor", anchor_s))
     shake_s = (
         f"● On · ≥{_fmt_tok(cfg['shake_min_context_tokens'])} tok → {_fmt_pct(cfg['shake_budget'])} (keep {cfg['shake_keep_recent_turns']} turns)"
         if cfg["shake_on_exit"]
         else "○ Off"
     )
-    lines.append(_box_row("Exit Auto-Shake", shake_s))
-    lines.append(_box_row("MCP + Scout", "● 5 spotlight tools + sunbeam-scout subagent"))
+    lines.extend(b.row_wrap("Exit Auto-Shake", shake_s))
+    lines.extend(b.row_wrap("MCP + Scout", "● 5 spotlight tools + sunbeam-scout subagent"))
 
     rows = _load_local_stats()
-    lines.append(_box_mid("Your Session Savings"))
+    lines.append(b.mid("Your Session Savings"))
     hook_rows = [r for r in rows if r.get("event", "post_tool") in ("post_tool", "cli_fold")]
     mcp_rows = [r for r in rows if str(r.get("event", "")).startswith("mcp_")]
     shake_rows = [r for r in rows if r.get("event") in ("shake_fork", "shake_in_place", "sunbeam_compact")]
@@ -314,47 +483,56 @@ def cmd_status() -> int:
 
     fold_rows = hook_rows + mcp_rows
     if fold_rows:
-        comps = [float(r.get("compression_pct") or 0.0) for r in fold_rows]
-        lats = [float(r.get("latency_ms") or 0.0) for r in fold_rows]
-        tot_in = sum(int(r.get("n_lines") or 0) for r in fold_rows)
-        tot_kept = sum(int(r.get("n_kept") or 0) for r in fold_rows)
-        tok_saved = sum(int(r.get("est_tokens_saved") or 0) for r in fold_rows)
+        comps = [_safe_float(r.get("compression_pct"), 0.0) for r in fold_rows]
+        lats = [_safe_float(r.get("latency_ms"), 0.0) for r in fold_rows]
+        tot_in = sum(_safe_int(r.get("n_lines"), 0) for r in fold_rows)
+        tot_kept = sum(_safe_int(r.get("n_kept"), 0) for r in fold_rows)
+        tok_saved = sum(max(0, _safe_int(r.get("est_tokens_saved"), 0)) for r in fold_rows)
         avg_comp = statistics.mean(comps)
         med_lat = statistics.median(lats)
-        lines.append(_box_row("Compression", f"{_bar(avg_comp / 100.0)} {avg_comp:.1f}% avg"))
-        lines.append(_box_row("Folded Outputs", f"{len(hook_rows)} hooks + {len(mcp_rows)} MCP · {tot_kept}/{tot_in} lines"))
-        lines.append(_box_row("Est. Saved", f"~{_fmt_tok(tok_saved)} tokens · {med_lat:.0f} ms median"))
+        bar_w = 10 if b.w < 60 else 16
+        lines.append(b.row("Compression", f"{_bar(avg_comp / 100.0, bar_w)} {avg_comp:.1f}% avg", val_color="green"))
+        lines.extend(b.row_wrap("Folded Outputs", f"{len(hook_rows)} hooks + {len(mcp_rows)} MCP · {tot_kept}/{tot_in} lines"))
+        lines.append(b.row("Est. Saved", f"~{_fmt_tok(tok_saved)} tokens · {med_lat:.0f} ms median"))
     else:
-        lines.append(_box_line("No folded tool outputs yet — read a large file to see live stats."))
+        lines.extend(b.line_wrap("No folded tool outputs yet — read a large file to see live stats."))
 
     if shake_rows:
-        sh_tok = sum(int(r.get("est_tokens_saved") or 0) for r in shake_rows)
-        lines.append(_box_row("Shake & Compact", f"{len(shake_rows)} runs · ~{_fmt_tok(sh_tok)} tokens reclaimed"))
+        sh_tok = sum(max(0, _safe_int(r.get("est_tokens_saved"), 0)) for r in shake_rows)
+        lines.extend(b.row_wrap("Shake & Compact", f"{len(shake_rows)} runs · ~{_fmt_tok(sh_tok)} tokens reclaimed"))
     if compact_rows:
-        lines.append(_box_row("Compact Anchors", f"{len(compact_rows)} saved across compactions"))
+        lines.append(b.row("Compact Anchors", f"{len(compact_rows)} saved across compactions"))
 
-    last_sh = _load_last_shake()
+    last_sh = _load_last_shake(cwd)
     if last_sh:
         sid_short = str(last_sh.get("session_id") or "")[:8]
-        lines.append(
-            _box_row(
+        lines.extend(
+            b.row_wrap(
                 "Last Exit Shake",
-                f"session {sid_short}… · {last_sh.get('folded_blocks')} blocks (-~{_fmt_tok(int(last_sh.get('est_tokens_saved') or 0))} tok)",
+                f"session {sid_short}… · {_safe_int(last_sh.get('folded_blocks'), 0)} blocks (-~{_fmt_tok(_safe_int(last_sh.get('est_tokens_saved'), 0))} tok)",
             )
         )
 
-    lines.append(_box_bot())
-    print("\n".join(lines))
-    return 0
+    lines.append(b.bot())
+    return "\n".join(lines), 0
 
 
-def cmd_config_show() -> int:
+def cmd_status() -> int:
+    text, rc = render_status()
+    print(text)
+    return rc
+
+
+def render_config_show(*, width: int | None = None, color_mode: str = "auto") -> tuple[str, int]:
     cfg, overrides = load_effective_config()
     health, _, err = _probe_config(cfg)
 
     def _tag_any(keys: tuple[str, ...], val_s: str) -> str:
-        envs = [overrides[k] for k in keys if k in overrides]
-        return f"{val_s}  [{', '.join(envs)}]" if envs else val_s
+        seen: list[str] = []
+        for k in keys:
+            if k in overrides and overrides[k] not in seen:
+                seen.append(overrides[k])
+        return f"{val_s}  [{', '.join(seen)}]" if seen else val_s
 
     def _tag(k: str, val_s: str) -> str:
         return _tag_any((k,), val_s)
@@ -370,121 +548,145 @@ def cmd_config_show() -> int:
         else "○ Off"
     )
 
+    b = _Box(width, color_mode=color_mode)
     lines = [
-        _box_top(f"Sunbeam Configuration v{VERSION}", f"preset: {cfg['preset']}"),
-        _box_row("Enabled", _tag("enabled", "● On" if cfg["enabled"] else "○ Off")),
-        *_box_row_wrap("Server URL", _tag("url", str(cfg["url"]))),
+        b.top(f"Sunbeam Configuration v{VERSION}", f"preset: {cfg['preset']}", badge_color="amber"),
+        b.row("Enabled", _tag("enabled", "● On" if cfg["enabled"] else "○ Off"), val_color="green" if cfg["enabled"] else "amber"),
+        *b.row_wrap("Server URL", _tag("url", str(cfg["url"]))),
     ]
     if health:
-        lines.append(_box_row("Connection", "online"))
+        lines.append(b.row("Connection", "online", val_color="green"))
     else:
-        lines.extend(_box_row_wrap("Connection", err))
+        lines.extend(b.row_wrap("Connection", err, val_color="red"))
     lines.extend([
-        _box_row("API Key", _tag("api_key", _mask_key(str(cfg["api_key"])))),
-        _box_row("Effort", _tag("effort", f"{cfg['effort']}  (low | med | high)")),
-        _box_mid("Live Tool Folding (PostToolUse)"),
-        *_box_row_wrap("Tools", _tag("tools", ", ".join(cfg["tools"]) or "none")),
-        _box_row("Budget", _tag("budget", f"{_fmt_pct(cfg['budget'])} kept  ({_bar(1.0 - cfg['budget'], 10)} saved)")),
-        _box_row("Min Lines", _tag("min_lines", f"{cfg['min_lines']} lines")),
-        _box_row("Min Context", _tag("min_context_tokens", f"{_fmt_tok(cfg['min_context_tokens'])} tok (0 = always)")),
-        *_box_row_wrap(
+        b.row("API Key", _tag("api_key", _mask_key(str(cfg["api_key"])))),
+        b.row("Effort", _tag("effort", f"{cfg['effort']}  (low | med | high)")),
+        b.mid("Live Tool Folding (PostToolUse)"),
+        *b.row_wrap("Tools", _tag("tools", ", ".join(cfg["tools"]) or "none")),
+        *b.row_wrap("Budget", _tag("budget", f"{_fmt_pct(cfg['budget'])} kept  ({_bar(1.0 - cfg['budget'], 10)} saved)")),
+        b.row("Min Lines", _tag("min_lines", f"{cfg['min_lines']} lines")),
+        *b.row_wrap("Min Context", _tag("min_context_tokens", f"{_fmt_tok(cfg['min_context_tokens'])} tok (0 = always)")),
+        *b.row_wrap(
             "High Context",
             _tag_any(("high_context_tokens", "high_context_budget", "high_context_min_lines"), high_ctx_str),
         ),
-        _box_mid("Compaction & Pre-Resume Shake"),
-        _box_row("Compact Anchor", _tag("compact_anchor", "● On" if cfg["compact_anchor"] else "○ Off")),
-        *_box_row_wrap(
+        b.mid("Compaction & Pre-Resume Shake"),
+        b.row("Compact Anchor", _tag("compact_anchor", "● On" if cfg["compact_anchor"] else "○ Off")),
+        *b.row_wrap(
             "Compact Budget",
             _tag_any(
                 ("compact_budget", "compact_max_chars", "compact_keep_recent_turns"),
                 f"{_fmt_pct(cfg['compact_budget'])} · ≤{_fmt_tok(cfg['compact_max_chars'])} chars · keep {cfg['compact_keep_recent_turns']} turns",
             ),
         ),
-        *_box_row_wrap(
+        *b.row_wrap(
             "Shake on Exit",
             _tag_any(
                 ("shake_on_exit", "shake_min_context_tokens", "shake_budget", "shake_keep_recent_turns"),
                 shake_exit_str,
             ),
         ),
-        _box_row("Timeout", _tag("timeout_ms", f"{cfg['timeout_ms']} ms (fail-open)")),
-        _box_mid("Presets"),
+        b.row("Timeout", _tag("timeout_ms", f"{cfg['timeout_ms']} ms (fail-open)")),
+        b.mid("Presets" + (f" [{overrides['preset']}]" if "preset" in overrides else "")),
     ])
     for pname, pvals in PRESETS.items():
         mark = "▸" if cfg["preset"] == pname else " "
-        lines.append(_box_line(f"{mark} {pname:<16} {pvals['description']}"))
+        col = "amber" if cfg["preset"] == pname else ""
+        lines.extend(b.line_wrap(f"{mark} {pname:<16} {pvals['description']}", color=col))
 
-    lines.append(_box_mid("Quick Actions"))
-    lines.append(_box_line("/sunbeam:config preset <balanced|aggressive|light|compaction-only>"))
-    lines.append(_box_line("/sunbeam:config set <url|effort|budget|shake-on-exit|tools> <val>"))
-    lines.append(_box_line("/sunbeam:shake  |  /sunbeam:compact  |  /sunbeam:restore"))
-    lines.append(_box_bot())
-    print("\n".join(lines))
-    return 0
+    lines.append(b.mid("Quick Actions"))
+    lines.extend(b.line_wrap("/sunbeam:menu  |  /sunbeam:status  |  /sunbeam:compact", color="cyan"))
+    lines.extend(b.line_wrap("/sunbeam:config preset <balanced|aggressive|light|compaction-only>", color="cyan"))
+    lines.extend(b.line_wrap("/sunbeam:shake  |  /sunbeam:restore  |  /sunbeam:statusline install", color="cyan"))
+    lines.append(b.bot())
+    return "\n".join(lines), 0
+
+
+def cmd_config_show() -> int:
+    text, rc = render_config_show()
+    print(text)
+    return rc
+
+
+def _is_secret_key_alias(alias: str) -> bool:
+    return KEY_ALIASES.get(alias.strip().lower()) == "api_key"
+
+
+def render_config(
+    args: list[str],
+    *,
+    width: int | None = None,
+    color_mode: str = "auto",
+    forbid_secret_chat: bool = False,
+) -> tuple[str, int]:
+    if not args or args[0] in ("show", "get", "view"):
+        return render_config_show(width=width, color_mode=color_mode)
+    sub = args[0].lower()
+    try:
+        if sub in ("on", "enable"):
+            update_setting("enabled", "true")
+            panel, rc = render_config_show(width=width, color_mode=color_mode)
+            return f"☀ Sunbeam enabled.\n{panel}", rc
+        if sub in ("off", "disable"):
+            update_setting("enabled", "false")
+            return "○ Sunbeam paused (fail-open passthrough). Re-enable with `/sunbeam:config on`.", 0
+        if sub == "reset":
+            reset_config(keep_url=True)
+            panel, rc = render_config_show(width=width, color_mode=color_mode)
+            return f"☀ Restored flagship `balanced` defaults (preserved Server URL & API key).\n{panel}", rc
+        if sub == "preset":
+            if len(args) < 2:
+                return f"Choose a preset: {', '.join(PRESETS)}", 2
+            apply_preset(args[1])
+            panel, rc = render_config_show(width=width, color_mode=color_mode)
+            return f"☀ Switched preset to `{args[1].lower()}`.\n{panel}", rc
+        if sub == "set":
+            if len(args) < 3:
+                return "Usage: /sunbeam:config set <key> <value>", 2
+            if forbid_secret_chat and _is_secret_key_alias(args[1]):
+                return (
+                    "For security, never paste API keys into chat. Configure `api_key` in `/plugin` "
+                    "(stored in Keychain), set `SUNBEAM_API_KEY` in your shell, or run `sunbeam_cli.py setup`."
+                ), 2
+            k, val, _ = update_setting(args[1], " ".join(args[2:]))
+            shown = _mask_key(str(val)) if k == "api_key" else val
+            panel, rc = render_config_show(width=width, color_mode=color_mode)
+            return f"☀ Saved `{k}` = `{shown}` ({_config_path()})\n{panel}", rc
+        if sub in PRESETS:
+            apply_preset(sub)
+            panel, rc = render_config_show(width=width, color_mode=color_mode)
+            return f"☀ Switched preset to `{sub}`.\n{panel}", rc
+        if len(args) >= 2:
+            if forbid_secret_chat and _is_secret_key_alias(args[0]):
+                return (
+                    "For security, never paste API keys into chat. Configure `api_key` in `/plugin` "
+                    "(stored in Keychain), set `SUNBEAM_API_KEY` in your shell, or run `sunbeam_cli.py setup`."
+                ), 2
+            k, val, _ = update_setting(args[0], " ".join(args[1:]))
+            shown = _mask_key(str(val)) if k == "api_key" else val
+            panel, rc = render_config_show(width=width, color_mode=color_mode)
+            return f"☀ Saved `{k}` = `{shown}` ({_config_path()})\n{panel}", rc
+    except (ValueError, OSError) as exc:
+        return f"Error: {exc}", 2
+    return "Usage: sunbeam_cli.py config [show | preset <name> | set <key> <value> | on | off | reset]", 2
 
 
 def cmd_config(args: list[str]) -> int:
-    if not args or args[0] in ("show", "get", "view"):
-        return cmd_config_show()
-    sub = args[0].lower()
-    if sub in ("on", "enable"):
-        update_setting("enabled", "true")
-        print("☀ Sunbeam enabled.")
-        return cmd_config_show()
-    if sub in ("off", "disable"):
-        update_setting("enabled", "false")
-        print("○ Sunbeam paused (fail-open passthrough). Re-enable with `/sunbeam:config on`.")
-        return 0
-    if sub == "reset":
-        reset_config(keep_url=True)
-        print("☀ Restored flagship `balanced` defaults (preserved Server URL & API key).")
-        return cmd_config_show()
-    if sub == "preset":
-        if len(args) < 2:
-            sys.stderr.write(f"Choose a preset: {', '.join(PRESETS)}\n")
-            return 2
-        try:
-            apply_preset(args[1])
-            print(f"☀ Switched preset to `{args[1].lower()}`.")
-            return cmd_config_show()
-        except ValueError as exc:
-            sys.stderr.write(f"Error: {exc}\n")
-            return 2
-    if sub == "set":
-        if len(args) < 3:
-            sys.stderr.write("Usage: /sunbeam:config set <key> <value>\n")
-            return 2
-        try:
-            k, val, _ = update_setting(args[1], " ".join(args[2:]))
-            shown = _mask_key(str(val)) if k == "api_key" else val
-            print(f"☀ Saved `{k}` = `{shown}` ({CONFIG_FILE})")
-            return cmd_config_show()
-        except ValueError as exc:
-            sys.stderr.write(f"Error: {exc}\n")
-            return 2
-    if sub in PRESETS:
-        apply_preset(sub)
-        print(f"☀ Switched preset to `{sub}`.")
-        return cmd_config_show()
-    if len(args) >= 2:
-        try:
-            k, val, _ = update_setting(args[0], " ".join(args[1:]))
-            shown = _mask_key(str(val)) if k == "api_key" else val
-            print(f"☀ Saved `{k}` = `{shown}` ({CONFIG_FILE})")
-            return cmd_config_show()
-        except ValueError as exc:
-            sys.stderr.write(f"Error: {exc}\n")
-            return 2
-    sys.stderr.write("Usage: sunbeam_cli.py config [show | preset <name> | set <key> <value> | on | off | reset]\n")
-    return 2
+    text, rc = render_config(args)
+    if rc == 0:
+        print(text)
+    else:
+        sys.stderr.write(text + "\n")
+    return rc
 
 
 def cmd_setup() -> int:
     """Interactive 4-step aesthetic terminal setup wizard (masks secrets via getpass)."""
     cfg = load_saved_config()
-    print(_box_top("Sunbeam Interactive Setup", f"v{VERSION}"))
-    print(_box_line("Configure Sunbeam once — settings persist across sessions."))
-    print(_box_bot())
+    b = _Box()
+    print(b.top("Sunbeam Interactive Setup", f"v{VERSION}", badge_color="amber"))
+    print(b.line("Configure Sunbeam once — settings persist across sessions."))
+    print(b.bot())
     print()
 
     try:
@@ -554,7 +756,7 @@ def cmd_setup() -> int:
         cfg["api_key"] = new_key
     cfg["preset"] = detect_preset(cfg)
     save_config(cfg)
-    print(f"\n☀ Saved to {CONFIG_FILE}\n")
+    print(f"\n☀ Saved to {_config_path()}\n")
     return cmd_config_show()
 
 
@@ -614,9 +816,9 @@ def cmd_fold(file_path: str, query: str) -> int:
         return 1
 
     folded_doc = str(res.get("folded_document") or "")
-    n_lines = max(1, int(res.get("n_lines") or len(doc.splitlines()) or 1))
-    n_kept = max(0, int(res.get("n_kept") or 0))
-    lat_ms = float(res.get("latency_ms") or 0.0)
+    n_lines = max(1, _safe_int(res.get("n_lines"), len(doc.splitlines()) or 1))
+    n_kept = max(0, _safe_int(res.get("n_kept"), 0))
+    lat_ms = _safe_float(res.get("latency_ms"), 0.0)
     record_stat(
         {
             "ts": round(time.time(), 1),
@@ -628,8 +830,8 @@ def cmd_fold(file_path: str, query: str) -> int:
             "est_tokens_saved": max(0, (len(doc) - len(folded_doc)) // 4),
             "effort": str(cfg["effort"]),
             "latency_ms": round(lat_ms, 1),
-            "tokens_in": int(res.get("tokens_in") or 0),
-            "cached_tokens": int(res.get("cached_tokens") or 0),
+            "tokens_in": _safe_int(res.get("tokens_in"), 0),
+            "cached_tokens": _safe_int(res.get("cached_tokens"), 0),
         },
         stats_file=STATS_FILE,
     )
@@ -689,7 +891,15 @@ def _parse_flag_args(
     return pos, flags
 
 
-def cmd_shake(args: list[str]) -> int:
+def render_shake(
+    args: list[str],
+    *,
+    default_transcript: str = "",
+    cwd: str = "",
+    forbid_in_place: bool = False,
+    width: int | None = None,
+    color_mode: str = "auto",
+) -> tuple[str, int]:
     try:
         pos, flags = _parse_flag_args(
             args,
@@ -697,26 +907,25 @@ def cmd_shake(args: list[str]) -> int:
             val_flags={"keep-turns", "budget", "query"},
         )
     except ValueError as exc:
-        sys.stderr.write(f"Error: {exc}\n")
-        return 2
+        return f"Error: {exc}", 2
     if flags.get("help"):
-        print("Usage: sunbeam_cli.py shake [session-uuid] [--estimate|--fork|--in-place] [--keep-turns N] [--budget B] [--query Q]")
-        return 0
+        return "Usage: sunbeam_cli.py shake [session-uuid] [--estimate|--fork|--in-place] [--keep-turns N] [--budget B] [--query Q]", 0
     if len(pos) > 1:
-        sys.stderr.write("Error: unexpected extra positional arguments (quote multi-word --query values).\n")
-        return 2
+        return "Error: unexpected extra positional arguments (quote multi-word --query values).", 2
 
-    session_arg = pos[0] if pos else ""
+    session_arg = pos[0] if pos else default_transcript
     mode = "fork"
     if flags.get("estimate"):
         mode = "estimate"
     elif flags.get("in-place"):
+        if forbid_in_place:
+            return "Error: --in-place is disabled for an active live session; use default fork mode or --estimate.", 2
         mode = "in_place"
 
     try:
         keep_turns = coerce_value("shake_keep_recent_turns", flags["keep-turns"]) if "keep-turns" in flags else None
         budget = coerce_value("shake_budget", flags["budget"]) if "budget" in flags else None
-        tp = resolve_transcript_path(session_arg)
+        tp = resolve_transcript_path(session_arg, cwd=cwd)
         res = shake_session(
             tp,
             mode=mode,
@@ -725,41 +934,55 @@ def cmd_shake(args: list[str]) -> int:
             query=str(flags.get("query") or ""),
         )
     except Exception as exc:
-        sys.stderr.write(f"Shake failed: {exc}\n")
-        return 1
+        return f"Shake failed: {exc}", 1
 
-    lines = [_box_top("Sunbeam Transcript Shake", mode.upper())]
-    lines.append(_box_row("Source Session", str(res.get("session_id") or "")))
+    b = _Box(width, color_mode=color_mode)
+    lines = [b.top("Sunbeam Transcript Shake", mode.upper(), badge_color="amber")]
+    lines.extend(b.row_wrap("Source Session", str(res.get("session_id") or "")))
     if mode == "estimate":
-        lines.append(_box_row("Active Context", f"~{_fmt_tok(int(res.get('active_tokens') or 0))} tokens"))
-        lines.append(_box_row("Eligible Blocks", f"{res.get('eligible_blocks')} historical tool outputs"))
-        lines.append(_box_row("Est. Reclaimable", f"~{_fmt_tok(int(res.get('est_tokens_savable') or 0))} tokens (keep {res.get('keep_recent_turns')} turns)"))
-        lines.append(_box_mid("Next Step"))
-        lines.append(_box_line("Run `/sunbeam:shake` to create a lean resumable fork."))
+        lines.append(b.row("Active Context", f"~{_fmt_tok(_safe_int(res.get('active_tokens'), 0))} tokens"))
+        lines.append(b.row("Eligible Blocks", f"{res.get('eligible_blocks')} historical tool outputs"))
+        lines.extend(b.row_wrap("Est. Reclaimable", f"~{_fmt_tok(_safe_int(res.get('est_tokens_savable'), 0))} tokens (keep {res.get('keep_recent_turns')} turns)", val_color="green"))
+        lines.append(b.mid("Next Step"))
+        lines.extend(b.line_wrap("Run `/sunbeam:shake` to create a lean resumable fork.", color="cyan"))
     elif not res.get("ok"):
         status_label = f"Skipped ({res['skipped']})" if res.get("skipped") else "Failed"
-        lines.append(_box_row("Status", status_label))
-        lines.extend(_box_row_wrap("Reason", str(res.get("error") or res.get("reason") or "Unknown error.")))
-        lines.append(_box_bot())
-        print("\n".join(lines))
-        return 1
-    elif int(res.get("folded_blocks") or 0) == 0:
-        lines.append(_box_row("Result", str(res.get("message") or "Already lean.")))
+        lines.append(b.row("Status", status_label, val_color="red"))
+        lines.extend(b.row_wrap("Reason", str(res.get("error") or res.get("reason") or "Unknown error."), val_color="red"))
+        lines.append(b.bot())
+        return "\n".join(lines), 1
+    elif _safe_int(res.get("folded_blocks"), 0) == 0:
+        lines.extend(b.row_wrap("Result", str(res.get("message") or "Already lean.")))
     else:
-        lines.append(_box_row("Folded Blocks", f"{res.get('folded_blocks')} historical tool outputs"))
-        lines.append(_box_row("Est. Reclaimed", f"~{_fmt_tok(int(res.get('est_tokens_saved') or 0))} tokens ({res.get('elapsed_ms')} ms)"))
+        lines.append(b.row("Folded Blocks", f"{res.get('folded_blocks')} historical tool outputs"))
+        lines.extend(b.row_wrap("Est. Reclaimed", f"~{_fmt_tok(_safe_int(res.get('est_tokens_saved'), 0))} tokens ({res.get('elapsed_ms')} ms)", val_color="green"))
         if mode == "fork":
-            lines.append(_box_row("Forked Session", str(res.get("new_session_id") or "")))
-            lines.append(_box_mid("Resume Shaken Session"))
-            lines.append(_box_line(str(res.get("resume_cmd") or "")))
+            lines.extend(b.row_wrap("Forked Session", str(res.get("new_session_id") or "")))
+            lines.append(b.mid("Resume Shaken Session"))
+            lines.extend(b.line_wrap(str(res.get("resume_cmd") or ""), color="cyan"))
         else:
-            lines.append(_box_row("Undo Backup", "Saved (.jsonl.gz) · restore via `/sunbeam:restore`"))
-    lines.append(_box_bot())
-    print("\n".join(lines))
-    return 0
+            lines.extend(b.row_wrap("Undo Backup", "Saved (.jsonl.gz) · restore via `/sunbeam:restore`"))
+    lines.append(b.bot())
+    return "\n".join(lines), 0
 
 
-def cmd_compact(args: list[str]) -> int:
+def cmd_shake(args: list[str]) -> int:
+    text, rc = render_shake(args)
+    if rc == 0 or strip_ansi(text).startswith("╭"):
+        print(text)
+    else:
+        sys.stderr.write(text + "\n")
+    return rc
+
+
+def render_compact(
+    args: list[str],
+    *,
+    default_transcript: str = "",
+    cwd: str = "",
+    width: int | None = None,
+    color_mode: str = "auto",
+) -> tuple[str, int]:
     try:
         pos, flags = _parse_flag_args(
             args,
@@ -767,20 +990,17 @@ def cmd_compact(args: list[str]) -> int:
             val_flags={"keep-turns", "budget", "query"},
         )
     except ValueError as exc:
-        sys.stderr.write(f"Error: {exc}\n")
-        return 2
+        return f"Error: {exc}", 2
     if flags.get("help"):
-        print("Usage: sunbeam_cli.py compact [session-uuid] [--keep-turns N] [--budget B] [--query Q] [--keep-history]")
-        return 0
+        return "Usage: sunbeam_cli.py compact [session-uuid] [--keep-turns N] [--budget B] [--query Q] [--keep-history]", 0
     if len(pos) > 1:
-        sys.stderr.write("Error: unexpected extra positional arguments (quote multi-word --query values).\n")
-        return 2
+        return "Error: unexpected extra positional arguments (quote multi-word --query values).", 2
 
-    session_arg = pos[0] if pos else ""
+    session_arg = pos[0] if pos else default_transcript
     try:
         keep_turns = coerce_value("compact_keep_recent_turns", flags["keep-turns"]) if "keep-turns" in flags else None
         budget = coerce_value("compact_budget", flags["budget"]) if "budget" in flags else None
-        tp = resolve_transcript_path(session_arg)
+        tp = resolve_transcript_path(session_arg, cwd=cwd)
         res = compact_session(
             tp,
             keep_recent_turns=keep_turns,
@@ -789,32 +1009,40 @@ def cmd_compact(args: list[str]) -> int:
             drop_history=not bool(flags.get("keep-history")),
         )
     except Exception as exc:
-        sys.stderr.write(f"Instant compact failed: {exc}\n")
-        return 1
+        return f"Instant compact failed: {exc}", 1
 
-    pre_t = int(res.get("pre_tokens") or 0)
-    post_t = int(res.get("post_tokens") or 0)
-    saved_t = int(res.get("est_tokens_saved") or 0)
+    pre_t = _safe_int(res.get("pre_tokens"), 0)
+    post_t = _safe_int(res.get("post_tokens"), 0)
+    saved_t = _safe_int(res.get("est_tokens_saved"), 0)
     pct = (100.0 * saved_t / pre_t) if pre_t > 0 else 0.0
-    kept_turns = int(res.get("preserved_turns") or 0)
+    kept_turns = _safe_int(res.get("preserved_turns"), 0)
     preserved_s = (
         f"Last {kept_turns} turn{'s' if kept_turns != 1 else ''} verbatim + {res.get('touched_files')} modified files"
         if kept_turns > 0
         else f"Active goal + verbatim evidence + {res.get('touched_files')} modified files"
     )
 
+    b = _Box(width, color_mode=color_mode)
     lines = [
-        _box_top("Sunbeam Instant Compact", f"{res.get('elapsed_ms')} ms"),
-        _box_row("Source Session", str(res.get("session_id") or "")),
-        _box_row("Compacted Fork", str(res.get("new_session_id") or "")),
-        _box_row("Context Cut", f"~{_fmt_tok(pre_t)} → ~{_fmt_tok(post_t)} tok (-{pct:.0f}% · ~{_fmt_tok(saved_t)} saved)"),
-        _box_row("Preserved", preserved_s),
-        _box_mid("Resume Compacted Session (Original Untouched)"),
-        _box_line(str(res.get("resume_cmd") or "")),
-        _box_bot(),
+        b.top("Sunbeam Instant Compact", f"{res.get('elapsed_ms')} ms", badge_color="green"),
+        *b.row_wrap("Source Session", str(res.get("session_id") or "")),
+        *b.row_wrap("Compacted Fork", str(res.get("new_session_id") or "")),
+        *b.row_wrap("Context Cut", f"~{_fmt_tok(pre_t)} → ~{_fmt_tok(post_t)} tok (-{pct:.0f}% · ~{_fmt_tok(saved_t)} saved)", val_color="green"),
+        *b.row_wrap("Preserved", preserved_s),
+        b.mid("Resume Compacted Session (Original Untouched)"),
+        *b.line_wrap(str(res.get("resume_cmd") or ""), color="cyan"),
+        b.bot(),
     ]
-    print("\n".join(lines))
-    return 0
+    return "\n".join(lines), 0
+
+
+def cmd_compact(args: list[str]) -> int:
+    text, rc = render_compact(args)
+    if rc == 0:
+        print(text)
+    else:
+        sys.stderr.write(text + "\n")
+    return rc
 
 
 def cmd_resume(args: list[str]) -> int:
@@ -865,7 +1093,7 @@ def cmd_resume(args: list[str]) -> int:
             target_sid = str(res["new_session_id"])
             print(
                 f"☀ Sunbeam compacted {res['session_id'][:8]}… → {target_sid[:8]}… "
-                f"(-~{_fmt_tok(int(res['est_tokens_saved']))} tok in {res['elapsed_ms']} ms)"
+                f"(-~{_fmt_tok(_safe_int(res['est_tokens_saved']))} tok in {res['elapsed_ms']} ms)"
             )
         else:
             keep_turns = coerce_value("shake_keep_recent_turns", flags["keep-turns"]) if "keep-turns" in flags else None
@@ -882,7 +1110,7 @@ def cmd_resume(args: list[str]) -> int:
             elif res.get("new_session_id"):
                 target_sid = str(res["new_session_id"])
                 print(
-                    f"☀ Sunbeam shook {res['folded_blocks']} blocks (-~{_fmt_tok(int(res['est_tokens_saved']))} tok) "
+                    f"☀ Sunbeam shook {res['folded_blocks']} blocks (-~{_fmt_tok(_safe_int(res['est_tokens_saved']))} tok) "
                     f"→ resuming fork {target_sid[:8]}…"
                 )
             else:
@@ -894,44 +1122,113 @@ def cmd_resume(args: list[str]) -> int:
     return 0
 
 
-def cmd_restore(args: list[str]) -> int:
+def _fmt_backup_ts(ts_val: Any) -> str:
+    try:
+        return datetime.fromtimestamp(int(ts_val)).strftime("%Y-%m-%d %H:%M")
+    except (TypeError, ValueError, OSError, OverflowError):
+        return "unknown"
+
+
+def render_restore(
+    args: list[str],
+    *,
+    width: int | None = None,
+    color_mode: str = "auto",
+    forbid_session_id: str = "",
+    forbid_force: bool = False,
+) -> tuple[str, int]:
     try:
         pos, flags = _parse_flag_args(args, bool_flags={"list", "force"}, val_flags=set())
     except ValueError as exc:
-        sys.stderr.write(f"Error: {exc}\n")
-        return 2
+        return f"Error: {exc}", 2
     if flags.get("help"):
-        print("Usage: sunbeam_cli.py restore [--list | <session-uuid> [--force]]")
-        return 0
+        return "Usage: sunbeam_cli.py restore [--list | <session-uuid> [--force]]", 0
     if len(pos) > 1:
-        sys.stderr.write("Error: unexpected extra positional arguments.\n")
-        return 2
+        return "Error: unexpected extra positional arguments.", 2
 
     if flags.get("list") or not pos:
         baks = list_backups()
-        lines = [_box_top("Sunbeam Session Backups", f"{len(baks)} saved")]
+        b = _Box(width, color_mode=color_mode)
+        lines = [b.top("Sunbeam Session Backups", f"{len(baks)} saved", badge_color="amber")]
         if not baks:
-            lines.append(_box_line("No in-place shake backups saved yet."))
+            lines.append(b.line("No in-place shake backups saved yet."))
         else:
-            for b in baks[:10]:
-                ts_s = datetime.fromtimestamp(int(b.get("ts") or 0)).strftime("%Y-%m-%d %H:%M")
-                sid = str(b.get("session_id") or "")
-                saved = int(b.get("est_tokens_saved") or 0)
-                lines.append(_box_line(f"{sid}  · {ts_s} · -~{_fmt_tok(saved)} tok"))
-            lines.append(_box_mid("Restore Command"))
-            lines.append(_box_line("/sunbeam:restore <session-uuid>"))
-        lines.append(_box_bot())
-        print("\n".join(lines))
-        return 0
+            for item in baks[:10]:
+                ts_s = _fmt_backup_ts(item.get("ts"))
+                sid = str(item.get("session_id") or "")
+                saved = _safe_int(item.get("est_tokens_saved"), 0)
+                lines.extend(b.line_wrap(f"{sid}  · {ts_s} · -~{_fmt_tok(saved)} tok"))
+            lines.append(b.mid("Restore Command"))
+            lines.extend(b.line_wrap("/sunbeam:restore <session-uuid>", color="cyan"))
+        lines.append(b.bot())
+        return "\n".join(lines), 0
+
+    target_sid = pos[0].strip()
+    if forbid_session_id and target_sid.lower() == forbid_session_id.strip().lower():
+        return (
+            "Error: cannot restore the currently active live session inside Claude Code. "
+            "Exit this session first, then run `sunbeam_cli.py restore <session-uuid>`."
+        ), 2
+    if forbid_force and flags.get("force"):
+        return "Error: --force is disabled inside an active Claude Code chat; exit first to force restore.", 2
 
     try:
-        res = restore_session(pos[0], force=bool(flags.get("force")))
+        res = restore_session(target_sid, force=bool(flags.get("force")))
     except Exception as exc:
-        sys.stderr.write(f"Restore failed: {exc}\n")
-        return 1
+        return f"Restore failed: {exc}", 1
 
-    print(f"☀ Restored session {res['session_id']} ({res['bytes']} bytes verified via SHA-256).")
-    return 0
+    return f"☀ Restored session {res['session_id']} ({res['bytes']} bytes verified via SHA-256).", 0
+
+
+def cmd_restore(args: list[str]) -> int:
+    text, rc = render_restore(args)
+    if rc == 0:
+        print(text)
+    else:
+        sys.stderr.write(text + "\n")
+    return rc
+
+
+def render_statusline_cmd(args: list[str], *, width: int | None = None, color_mode: str = "auto") -> tuple[str, int]:
+    sub = args[0].lower() if args else "preview"
+    try:
+        if sub == "install":
+            ok, msg = install_statusline()
+            return (f"☀ {msg}" if ok else f"Error: {msg}"), (0 if ok else 1)
+        if sub == "uninstall":
+            ok, msg = uninstall_statusline()
+            return (f"☀ {msg}" if ok else f"Error: {msg}"), (0 if ok else 1)
+        if sub == "preview":
+            b = _Box(width, color_mode=color_mode)
+            lines = [
+                b.top("Sunbeam Live StatusLine", "RESPONSIVE", badge_color="amber"),
+                *b.row_wrap("Wide (120 col)", strip_ansi(render_sunbeam_segment({}, columns=120, use_color=False))),
+                *b.row_wrap("Medium (80 col)", strip_ansi(render_sunbeam_segment({}, columns=80, use_color=False))),
+                *b.row_wrap("Narrow (50 col)", strip_ansi(render_sunbeam_segment({}, columns=50, use_color=False))),
+                b.mid("Commands"),
+                *b.line_wrap("/sunbeam:statusline install    (chains with existing statusLine)", color="cyan"),
+                *b.line_wrap("/sunbeam:statusline uninstall  (restores exact prior statusLine)", color="cyan"),
+                b.bot(),
+            ]
+            return "\n".join(lines), 0
+    except Exception as exc:
+        return f"Error: {exc}", 1
+    return "Usage: sunbeam_cli.py statusline [install | uninstall | preview]", 2
+
+
+def cmd_statusline(args: list[str]) -> int:
+    text, rc = render_statusline_cmd(args)
+    if rc == 0:
+        print(text)
+    else:
+        sys.stderr.write(text + "\n")
+    return rc
+
+
+def cmd_ui() -> int:
+    from sunbeam_tui import run_tui  # noqa: E402
+
+    return run_tui()
 
 
 def main() -> int:
@@ -940,6 +1237,10 @@ def main() -> int:
     sub = sys.argv[1]
     if sub == "config":
         return cmd_config(sys.argv[2:])
+    if sub == "ui":
+        return cmd_ui()
+    if sub == "statusline":
+        return cmd_statusline(sys.argv[2:])
     if sub == "setup":
         return cmd_setup()
     if sub == "fold" and len(sys.argv) >= 4:
@@ -953,8 +1254,8 @@ def main() -> int:
     if sub == "restore":
         return cmd_restore(sys.argv[2:])
     sys.stderr.write(
-        "Usage: sunbeam_cli.py status | config [...] | setup | fold <file_path> <query> | "
-        "shake [...] | compact [...] | resume [...] | restore [...]\n"
+        "Usage: sunbeam_cli.py status | config [...] | ui | statusline [...] | setup | "
+        "fold <file_path> <query> | shake [...] | compact [...] | resume [...] | restore [...]\n"
     )
     return 2
 
