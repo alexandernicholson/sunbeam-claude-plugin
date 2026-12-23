@@ -1,12 +1,13 @@
-# Sunbeam Claude Code Plugin (`v0.8.0`)
+# Sunbeam Claude Code Plugin (`v0.8.1`)
 
-Full-stack, zero-dependency, attention-trained context folding and native Claude Code UI via a live `sunbeam-server` (`/v1/fold` & `/v1/spotlight`).
+Full-stack, zero-dependency, model-first attention-trained context folding and native Claude Code UI via a live `sunbeam-server` (`/v1/fold` & `/v1/spotlight`).
 
 Works **hands-free out of the box** with recall-first flagship defaults (**`balanced`** preset):
-1. **Stateful Cross-Call Tool Shaping (`PostToolUse` — `sunbeam_shape.py`):**
-   - **Cross-call dedup & re-ask auto-expand:** Tracks seen & hidden lines per session (`flock`-protected `ShapeState`). Collapses repeated lines already in context, and **automatically expands verbatim** if Claude re-requests a previously folded `Read` range or output — so Claude never fights the compressor.
-   - **Verbatim spillback artifacts (`0600`):** Spills full non-file outputs (`Bash`, `Grep`, `WebFetch`, external `mcp__*`) locally (`~/.cache/sunbeam-claude-plugin/spills/`, bounded & 24h auto-pruned) and embeds exact `Read(<spill_path>, offset, limit)` pointers in every fold marker.
-   - **Domain shapers + zero-latency local compactors:** Automatically detects test/lint runs (`pytest`, `cargo test`, `jest`, `vitest`, `go test`, `ruff`, `mypy`) and pins failure headers, tracebacks, assertions, and summary lines; restores `diff --git` / `@@` hunks and Markdown `#` headers; locally compacts giant JSON dumps (`≥8 KB`) and caps pathological `>400`-char minified lines with zero network latency.
+1. **Model-First `PostToolUse` Folding + Lossless Plumbing ([sunbeam_shape.py](scripts/sunbeam_shape.py)):**
+   - **Sunbeam-1 scores everything (zero heuristic guessing):** Compact single-line JSON responses (`≥6 KB`) are pretty-printed onto clean lines and sent straight to Sunbeam-1 `/v1/fold` so the model finds the exact matching item/field anywhere in the payload by attention instead of blindly slicing head/tail.
+   - **Re-ask auto-expand (`ShapeState`):** Tracks folded `Read` ranges and hidden line hashes per session (`flock`-protected, auto-cleared on `PostCompact` and `SessionEnd`). If Claude re-requests a folded range or hidden output, it automatically passes through verbatim.
+   - **Verbatim spillback artifacts (`0600`):** Spills exact line-addressable outputs for folded non-file tools (`Bash`, `Grep`, `WebFetch`, external `mcp__*`) locally (`~/.cache/sunbeam-claude-plugin/spills/`, bounded & auto-cleaned) and embeds exact `Read(<spill_path>, offset, limit)` pointers in every fold marker.
+   - **Minimal structural guards:** Preserves exact 1-based `N→code` line numbers on folded `Read`s, restores `diff --git`/`@@` hunk headers (plus Markdown `#` & `Grep` file headers), and caps only truly pathological single-line blobs (`>2,000` chars, e.g. base64/minified bundles) with exact 1-based spill offsets.
 2. **2-Stage Semantic Codebase Finder (`sunbeam_find`) + 5 Spotlight MCP Tools (`.mcp.json`):**
    - **`sunbeam_find`:** Stage 1 scores the entire workspace file + top-level symbol catalog (up to 2,000 files) in ONE fast `effort="low"` `/v1/spotlight` pass (always pinning explicitly named files); Stage 2 localizes exact contiguous line-range heat spans (`L42–L88`) across the top files in parallel (default `effort="med"` for fast L12→L16 cascade, overridable to `high`).
    - Plus `sunbeam_focus_file`, `sunbeam_ask_many` (1–20 batched questions over 1 Prefix-KV prefill), `sunbeam_search_repo` (upgraded to the 2-stage engine), `sunbeam_focus_log`, and `sunbeam_shake_session`, alongside the read-only `agents/sunbeam-scout.md` subagent.
@@ -27,7 +28,7 @@ Works **hands-free out of the box** with recall-first flagship defaults (**`bala
 claude plugin marketplace add alexandernicholson/sunbeam-claude-plugin
 claude plugin install sunbeam@sunbeam-marketplace
 ```
-For an existing installation, refresh the marketplace and update to **0.8.0**:
+For an existing installation, refresh the marketplace and update to **0.8.1**:
 ```bash
 claude plugin marketplace update sunbeam-marketplace
 claude plugin update sunbeam@sunbeam-marketplace
@@ -140,18 +141,18 @@ Any setting can be overridden per session via `SUNBEAM_*` environment variables 
 
 ---
 
-## Architecture Comparison: `omp` Native Spotlight vs. Sunbeam Claude Code Plugin (`v0.8.0`)
+## Architecture Comparison: `omp` Native Spotlight vs. Sunbeam Claude Code Plugin (`v0.8.1`)
 
-Both [`omp`](https://github.com/can1357/oh-my-pi) (`v19.8+`) and `sunbeam-claude-plugin` (`v0.8.0`) run against the exact same Sunbeam `/v1/fold` & `/v1/spotlight` model server. While `omp` owns its native harness and `sunbeam-claude-plugin` operates cleanly over Claude Code's public hooks, MCP, and JSONL session boundaries, **`v0.8.0` closes every major capability gap across all three pillars**:
+Both [`omp`](https://github.com/can1357/oh-my-pi) (`v19.8+`) and `sunbeam-claude-plugin` (`v0.8.1`) run against the exact same Sunbeam `/v1/fold` & `/v1/spotlight` model server. While `omp` owns its native harness and `sunbeam-claude-plugin` operates cleanly over Claude Code's public hooks, MCP, and JSONL session boundaries, **`v0.8.1` takes a pure model-first approach across all three pillars (tools-only, zero skills)**:
 
 ### 1. Tool Results
 
-| Dimension | `omp` (`spotlight/shape/*`, `spotlight/index.ts`) | `sunbeam-claude-plugin v0.8.0` (`sunbeam_hook.py`, `sunbeam_shape.py`) |
+| Dimension | `omp` (`spotlight/shape/*`, `spotlight/index.ts`) | `sunbeam-claude-plugin v0.8.1` (`sunbeam_hook.py`, `sunbeam_shape.py`) |
 |---|---|---|
-| **Interception point** | Native tool pipeline (`read`, `bash`, `eval` shape themselves; all other non-error tools shaped via `shapeCalledTool`) | Claude Code `PostToolUse` hook (`Read`, `Bash`, `Grep`, `WebFetch`, external `mcp__*`) + 6 proactive MCP tools |
+| **Interception point** | Native tool pipeline (`read`, `bash`, `eval` shape themselves; all other non-error tools shaped via `shapeCalledTool`) | Claude Code `PostToolUse` hook (`Read`, `Bash`, `Grep`, `WebFetch`, external `mcp__*`) + 6 proactive MCP tools (zero skills) |
 | **Query / intent signal** | Injects explicit `i` (intent) parameter into tool schemas + system prompt (`SPOTLIGHT_INTENT_GUIDANCE`) | Automatically inferred from `UserPromptSubmit` + live current-turn assistant text (`extract_live_turn_context`) + tool arguments (zero schema changes required) |
-| **Domain-specific shaping** | AST outlines, Markdown/doc folding, test/lint failure+summary extractor, JSON dump compaction, diff/heading preservation, 400-char line cap | Server `/v1/fold` with AST enclosing signatures (`include_dependencies`) **fused with** client-side test/lint failure+summary pinning (`pytest`/`cargo`/`jest`/`go test`/`ruff`/`mypy`), `diff --git`/`@@` + Markdown `#` + grep header restoration, zero-latency JSON dump compactor (`≥8 KB`), 400-char line cap, independent `stdout`/`stderr` folding, and adaptive high-context tightening |
-| **Cross-call dedup & recovery** | Stateful `ShapeState` collapses already-seen lines, re-ask auto-expands, spills full text to `local://` artifacts | **`flock`-protected `ShapeState`** collapses repeated already-seen lines across calls, **auto-expands verbatim on re-ask** (overlapping `Read` range or `≥45%` previously hidden content), and **spills full non-file outputs (`0600`, bounded & 24h auto-pruned)** with `Read(<spill_path>, offset, limit)` pointers in every fold marker + narrow `Read(offset, limit)` zoom bypass |
+| **Shaping philosophy** | Multi-layer client heuristics (AST outlines, test-run regex extractor, local JSON dump compactor, 400-char line cap) | **Pure model-first:** Sunbeam-1 `/v1/fold` scores everything directly (including compact `≥6 KB` JSON pretty-printed onto lines so the model finds any matching item by attention, plus AST enclosing signatures via `include_dependencies`), with minimal lossless guards (`diff --git`/`@@` & Markdown/Grep headers, 1-based `N→code` `Read` lines, and `>2,000`-char pathological blob cap) |
+| **Recovery & re-ask** | Stateful `ShapeState` collapses already-seen lines, re-ask auto-expands, spills full text to `local://` artifacts | **`flock`-protected `ShapeState`** auto-expands verbatim on re-ask (overlapping `Read` range or `≥45%` hidden output, cleared on `PostCompact`/`SessionEnd`) + **verbatim spillback (`0600`, bounded & auto-cleaned)** with exact `Read(<spill_path>, offset, limit)` pointers in every fold marker + narrow `Read(offset, limit)` zoom bypass |
 | **Experimentation & fallback** | Built-in `holdout` / `scoreFree` A/B shares and rule-based fallback | Strict fail-open passthrough on server timeout/error (`timeout_ms = 12000`) |
 
 ### 2. File Ranking

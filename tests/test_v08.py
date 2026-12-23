@@ -173,40 +173,40 @@ class TestSunbeamV08(unittest.TestCase):
         os.environ.update(self.old_env)
         self.tmp.cleanup()
 
-    # ── Milestone A: Stateful Tool Shaping ──────────────────────────────────
+    # ── Milestone A: Model-First PostToolUse + Spillback + Re-Ask ───────────
 
-    def test_milestone_a_test_shaper_spillback_structural_headers_and_reask(self):
+    def test_milestone_a_model_first_json_spillback_diff_headers_and_reask(self):
         with _MockV08Server() as srv:
             os.environ["SUNBEAM_URL"] = srv.url
             sid = "sess-v08-shape"
-            sunbeam_hook.handle_prompt({"session_id": sid, "prompt": "Fix the failing auth test", "cwd": self.tmp.name})
+            sunbeam_hook.handle_prompt({"session_id": sid, "prompt": "Find CRITICAL_TARGET in the API response", "cwd": self.tmp.name})
 
-            # 1) Pytest output: test shaper pins FAILED + AssertionError + traceback + summary even when fold skips them!
-            pytest_lines = [f"tests/test_ok.py::test_case_{i} PASSED" for i in range(130)]
-            pytest_lines[60] = "=== FAILURES ==="
-            pytest_lines[61] = "___ test_jwt_expiry ___"
-            pytest_lines[62] = '  File "src/auth.py", line 88, in verify_token'
-            pytest_lines[63] = "E   AssertionError: expected 401 got 200"
-            pytest_lines[129] = "1 failed, 128 passed in 2.31s"
-            out = sunbeam_hook.handle_post_tool(
+            # 1) Compact 1-line JSON (>=6KB) is pretty-printed and sent STRAIGHT to Sunbeam-1 `/v1/fold`
+            #    so the model finds item #37 (`CRITICAL_TARGET`) instead of blind head/tail slicing!
+            calls_before = srv.fold_calls
+            items = [
+                {"id": i, "payload": ("CRITICAL_TARGET_RECORD_37" if i == 37 else f"record_value_{i}_" + ("x" * 100))}
+                for i in range(60)
+            ]
+            big_json = json.dumps(items)
+            j_out = sunbeam_hook.handle_post_tool(
                 {
                     "session_id": sid,
                     "tool_name": "Bash",
-                    "tool_input": {"command": "pytest -v tests/"},
-                    "tool_response": {"stdout": "\n".join(pytest_lines), "stderr": ""},
+                    "tool_input": {"command": "curl -s http://api/items"},
+                    "tool_response": {"stdout": big_json, "stderr": ""},
                 }
             )
-            self.assertIsNotNone(out)
-            shaped = out["hookSpecificOutput"]["updatedToolOutput"]["stdout"]
-            self.assertIn("test_shaped", shaped)
-            self.assertIn("AssertionError: expected 401 got 200", shaped)
-            self.assertIn("1 failed, 128 passed in 2.31s", shaped)
-            # Verbatim spillback file created with mode 0600 and pointer embedded!
-            self.assertIn("Read(", shaped)
+            self.assertIsNotNone(j_out)
+            self.assertEqual(srv.fold_calls, calls_before + 1)  # Model scored it!
+            j_txt = j_out["hookSpecificOutput"]["updatedToolOutput"]["stdout"]
+            self.assertIn("CRITICAL_TARGET_RECORD_37", j_txt)
+            # Verbatim line-addressable spill file created with mode 0600 and pointer embedded!
+            self.assertIn("Read(", j_txt)
             spill_files = list((sunbeam_shape.SPILL_DIR / sunbeam_client.session_hash(sid)).glob("*.txt"))
             self.assertEqual(len(spill_files), 1)
             self.assertEqual(stat.S_IMODE(os.stat(spill_files[0]).st_mode), 0o600)
-            self.assertEqual(spill_files[0].read_text(encoding="utf-8"), "\n".join(pytest_lines))
+            self.assertIn("CRITICAL_TARGET_RECORD_37", spill_files[0].read_text(encoding="utf-8"))
 
             # 2) Structural diff headers restored when a line inside a diff hunk is kept
             diff_lines = [
@@ -252,23 +252,7 @@ class TestSunbeamV08(unittest.TestCase):
             )
             self.assertIsNone(r2)  # Re-ask auto-expands verbatim!
 
-            # 4) Local zero-latency JSON dump compactor + 400-char line cap (no network call!)
-            calls_before = srv.fold_calls
-            big_json = json.dumps([{"id": i, "payload": f"record_value_{i}_" + ("x" * 120)} for i in range(60)])
-            j_out = sunbeam_hook.handle_post_tool(
-                {
-                    "session_id": sid,
-                    "tool_name": "Bash",
-                    "tool_input": {"command": "curl -s http://api/items"},
-                    "tool_response": {"stdout": big_json, "stderr": ""},
-                }
-            )
-            self.assertIsNotNone(j_out)
-            self.assertEqual(srv.fold_calls, calls_before)  # 0 network calls!
-            j_txt = j_out["hookSpecificOutput"]["updatedToolOutput"]["stdout"]
-            self.assertIn("JSON dump compacted", j_txt)
-            self.assertIn("55 omitted JSON items", j_txt)
-
+            # 4) Non-JSON truly pathological single-line blob (>2000 chars) capped with spill pointer
             long_blob = "MINIFIED_BUNDLE=" + ("a" * 5000)
             c_out = sunbeam_hook.handle_post_tool(
                 {
@@ -279,8 +263,7 @@ class TestSunbeamV08(unittest.TestCase):
                 }
             )
             self.assertIsNotNone(c_out)
-            self.assertEqual(srv.fold_calls, calls_before)
-            self.assertIn("capped 1 long line(s)", c_out["hookSpecificOutput"]["updatedToolOutput"]["stdout"])
+            self.assertIn("capped 1 huge line(s)", c_out["hookSpecificOutput"]["updatedToolOutput"]["stdout"])
 
     # ── Milestone B: supersedeReads + Dual-Probe Compact + Early Auto-Shake ──
 
@@ -491,12 +474,12 @@ class TestSunbeamV08(unittest.TestCase):
     def test_v08_audit_hardening_post_compact_line_numbers_globs_secrets_and_pending_reads(self):
         # 1) P0 #1: handle_post_compact clears ShapeState AND session spills!
         sid = "sess-post-compact-clear"
-        sunbeam_shape.update_shape_state(sid, shown_lines=["line_a_content_unique_123456"], hidden_lines=[])
+        sunbeam_shape.update_shape_state(sid, shown_lines=[], hidden_lines=["line_a_content_unique_123456"])
         sp = sunbeam_shape.save_spill_artifact(sid, "Bash", "secret output")
         self.assertTrue(Path(sp).is_file())
         sunbeam_hook.handle_post_compact({"session_id": sid})
         st_after = sunbeam_shape.load_shape_state(sid)
-        self.assertEqual(st_after["seen"], [])
+        self.assertEqual(st_after["hidden"], [])
         self.assertFalse(Path(sp).exists())
 
         # 2) P0 #2: short Read re-reads NEVER enter infinite collapse loop!
@@ -526,9 +509,9 @@ class TestSunbeamV08(unittest.TestCase):
             self.assertIsNotNone(r_long)
             self.assertIn("140→def long_func_139", r_long["hookSpecificOutput"]["updatedToolOutput"]["file"]["content"])
 
-            # 4) P1 #4: Exact 1-based raw spill line offset on long line inside masked fold!
+            # 4) Exact 1-based raw spill line offset on pathological >2000-char line inside masked fold!
             mixed_lines = [f"normal_line_{i}: value={i}" for i in range(130)]
-            mixed_lines[100] = "CRITICAL_TARGET=" + ("Z" * 600)
+            mixed_lines[100] = "CRITICAL_TARGET=" + ("Z" * 2400)
             r_cap = sunbeam_hook.handle_post_tool(
                 {
                     "session_id": sid_short,
@@ -541,9 +524,9 @@ class TestSunbeamV08(unittest.TestCase):
             cap_out = r_cap["hookSpecificOutput"]["updatedToolOutput"]["stdout"]
             self.assertIn("offset=101, limit=1", cap_out)
 
-            # 5) P1 #3: Test run #2 stays shaped (no false re-ask dump of passing lines!) & ANSI-colored cargo error pinned!
+            # 5) Test run #2 stays folded (passing noise excluded from hidden re-ask targets!)
             ansi_test = [f"\x1b[32mtest mod::ok_{i} ... ok\x1b[0m" for i in range(120)]
-            ansi_test[60] = "\x1b[31merror[E0308]: mismatched types in src/main.rs:42\x1b[0m"
+            ansi_test[60] = "\x1b[31mCRITICAL_TARGET error[E0308]: mismatched types in src/main.rs:42\x1b[0m"
             ansi_test[119] = "test result: FAILED. 119 passed; 1 failed"
             t_ev = {
                 "session_id": sid_short,
@@ -554,7 +537,7 @@ class TestSunbeamV08(unittest.TestCase):
             t1 = sunbeam_hook.handle_post_tool(t_ev)
             t2 = sunbeam_hook.handle_post_tool(t_ev)
             self.assertIsNotNone(t1)
-            self.assertIsNotNone(t2)  # Run #2 MUST remain shaped!
+            self.assertIsNotNone(t2)  # Run #2 MUST remain folded by Sunbeam!
             self.assertIn("error[E0308]", t1["hookSpecificOutput"]["updatedToolOutput"]["stdout"])
 
         # 6) P1 #5 (Helium): Pending/interrupted Edit without tool_result & PDF `pages` Read NEVER supersede!

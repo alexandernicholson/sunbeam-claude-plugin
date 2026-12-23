@@ -1,27 +1,24 @@
 #!/usr/bin/env python3
 """
-Sunbeam Stateful Tool-Result Shaping Engine (pure Python 3 stdlib).
+Sunbeam Model-First Tool-Result Plumbing (pure Python 3 stdlib).
 
-Brings `omp`-grade tool-output shaping to stock Claude Code via `PostToolUse`:
-  1. Per-session `ShapeState` (flock-protected JSON in `STATE_DIR`):
-       - Tracks normalized hashes of lines already shown to Claude -> collapses repeated unchanged
-         runs (`[... N lines already shown earlier ...]`) across calls.
-       - Tracks hashes of lines hidden by our cuts + folded file line ranges -> automatically
-         detects re-asks (re-reading a folded range or re-running a command targeting hidden lines)
-         and passes them through 100% raw so Claude never fights the compressor.
-  2. Artifact Spillback (`CACHE_DIR/spills/<session_hash>/`):
-       - Saves exact raw verbatim output whenever a non-file tool (`Bash`, `Grep`, `WebFetch`,
-         external `mcp__*`) is folded or capped, and emits exact `Read(<spill_path>, offset, limit)`
-         pointers so zero lines are ever permanently lost. Cleaned up on `SessionEnd` and `PostCompact`.
-  3. Domain-Specific Shapers around `Sunbeam-1`:
-       - Test & lint run shaper (`pytest`, `cargo test`, `jest`, `vitest`, `go test`, `rspec`,
-         `mypy`, `ruff`, `tsc`, etc.): pins failure blocks (`-2/+6` context), stack traces, diffs,
-         summaries, and tail 6 lines 100% verbatim while folding passing noise.
-       - Structural header restoration: keeps enclosing `diff --git` / `@@` hunks, Markdown
-         `#`/`##`/`###` headings (on Markdown files), and `grep` file headers.
-       - Structured JSON dump compactor: collapses repetitive large JSON arrays (`>=20` items)
-         with strict size/depth/node caps, preserving schema, head/tail samples, and spill pointer.
-       - 400-character long-line cap with exact 1-based spill offsets.
+Keeps PostToolUse 100% model-first (zero heuristic JSON slicing, zero regex test-run bloating,
+zero local line-hash dedup) while adding three lossless client-side capabilities around Sunbeam-1:
+  1. Per-session Re-Ask Auto-Expand (`ShapeState`, flock-protected JSON in `STATE_DIR`):
+       - Tracks folded `Read` line ranges + hashes of hidden lines so if Claude re-requests a
+         previously folded range or hidden output, it automatically passes through verbatim.
+       - Cleared automatically on `PostCompact` and `SessionEnd`.
+  2. Verbatim Artifact Spillback (`CACHE_DIR/spills/<session_hash>/`, mode `0600`):
+       - Saves exact line-addressable output whenever a non-file tool (`Bash`, `Grep`, `WebFetch`,
+         external `mcp__*`) is folded by Sunbeam-1, embedding `Read(<spill_path>, offset, limit)`
+         pointers in every fold marker. Zero orphaned spills; `O_DIRECTORY | O_NOFOLLOW` cleanup.
+  3. Minimal Structural Plumbing:
+       - Pretty-prints single-line minified JSON (`>=6 KB`, `<=2 MiB`) onto clean lines so
+         Sunbeam-1 scores every object/field by attention instead of bypassing on line count.
+       - Restores `diff --git` / `@@` hunk headers, Markdown `#` headings (on Markdown files),
+         and `Grep` file headers around Sunbeam-selected lines.
+       - Caps only pathological single-line blobs (`>2,000` chars, e.g. base64 / minified bundles)
+         with exact 1-based spill offsets.
 """
 from __future__ import annotations
 
@@ -55,54 +52,22 @@ from sunbeam_client import (  # noqa: E402
 )
 
 SPILL_DIR = CACHE_DIR / "spills"
-MAX_SEEN_HASHES = 6000
 MAX_HIDDEN_HASHES = 6000
 MAX_FOLDED_FILES = 200
 MAX_RANGES_PER_FILE = 24
 MAX_SPILL_FILES_PER_SESSION = 40
 MAX_SPILL_BYTES_PER_SESSION = 20 * 1024 * 1024
 MAX_SPILL_FILE_BYTES = 8 * 1024 * 1024
-MAX_JSON_DUMP_BYTES = 2 * 1024 * 1024
-MAX_JSON_COMPACT_NODES = 50_000
+MAX_JSON_FORMAT_BYTES = 2 * 1024 * 1024
 SPILL_TTL_SECS = 86400.0
 STATE_TTL_SECS = 86400.0
-DEFAULT_LINE_CAP = 400
+PATHOLOGICAL_LINE_CAP = 2000
 
 _LINE_NUM_PREFIX_RE = re.compile(r"^\s*\d+\s*(?:→|\||:|\t)\s?")
 _TRIVIAL_LINE_RE = re.compile(r"^[\s{}\[\](),;:/\\*#=+-]*$")
-_TEST_CMD_RE = re.compile(
-    r"\b(?:pytest|py\.test|unittest|cargo\s+(?:test|nextest|clippy|check)|"
-    r"npm\s+test|pnpm\s+test|yarn\s+test|bun\s+test|jest|vitest|mocha|"
-    r"go\s+test|rspec|bundle\s+exec\s+rspec|rails\s+test|"
-    r"eslint|ruff|mypy|pyright|tsc|flake8|golangci-lint|ctest|xcodebuild\s+test)\b",
-    re.IGNORECASE,
-)
-_TEST_OUT_SIGN_RE = re.compile(
-    r"(?:^=+\s*(?:FAILURES|ERRORS|test session starts|short test summary)\s*=+$|"
-    r"^\s*Test Files\s+\d|^\s*Tests\s+\d+\s+(?:failed|passed)|"
-    r"\b\d+\s+passed\b[^\n]{0,80}\b\d+\s+(?:failed|error)|"
-    r"^test result:\s*(?:ok|FAILED)\.)",
-    re.MULTILINE,
-)
-_FAIL_LINE_RE = re.compile(
-    r"\b(?:FAIL(?:ED|URE|S)?|ERRORS?|Error|Errno|Exception|Traceback|AssertionError|"
-    r"assert(?:ion)?|Expected|Received|panicked|panic:|Timeout|timed out)\b|"
-    r"\berror(?:\[[A-Za-z0-9_-]+\])?:|"
-    r"[×✗✕]|^E\s+|^>\s+|^\s+at\s+\S+|\.(?:py|ts|tsx|js|jsx|rs|go|rb|c|cc|cpp|m|mm):\d+"
-)
-_PURE_WARNING_RE = re.compile(
-    r"^\s*(?:warnings? summary|(?:\d+\s+)?warnings?\b|DeprecationWarning|UserWarning|FutureWarning|PendingDeprecationWarning)",
-    re.IGNORECASE,
-)
 _PASS_NOISE_RE = re.compile(
     r"^\s*(?:[✓√✔]|PASS(?:ED)?\b|ok\s+\S|test\s+\S+\s+\.\.\.\s+ok\b|\S+::\S+\s+PASSED\b)"
 )
-_SUMMARY_LINE_RE = re.compile(
-    r"\b\d+\s+(?:passed|failed|skipped|errors?|xfailed|warnings?|tests?)\b|"
-    r"Test Files|^\s*Tests\s+\d|Duration|^=+.*=+$|^test result:|exit code",
-    re.IGNORECASE,
-)
-_DIFF_HEADER_RE = re.compile(r"^(?:diff --git |---\s|\+\+\+\s|@@\s)")
 _MD_HEADING_RE = re.compile(r"^(#{1,4})\s+\S")
 _MD_EXTS = frozenset({".md", ".mdx", ".markdown", ".rst", ".txt", ".adoc"})
 _GREP_FILE_HDR_RE = re.compile(r"^[A-Za-z0-9_./\\-]+\.[A-Za-z0-9_+-]{1,12}$")
@@ -116,11 +81,6 @@ def _norm_line_hash(line: str) -> str:
         return ""
     s = re.sub(r"\s+", " ", s)
     return hashlib.sha256(s.encode("utf-8", errors="ignore")).hexdigest()[:16]
-
-
-def _is_structural_line(line: str) -> bool:
-    clean = strip_ansi(line)
-    return bool(_DIFF_HEADER_RE.match(clean) or _MD_HEADING_RE.match(clean) or clean.startswith("[Sunbeam ·"))
 
 
 def _state_path(session_id: str) -> Path:
@@ -161,7 +121,7 @@ def _release_lock(fd: int | None) -> None:
 
 
 def load_shape_state(session_id: str) -> dict[str, Any]:
-    empty: dict[str, Any] = {"seen": [], "hidden": [], "folded_ranges": {}, "ts": time.time()}
+    empty: dict[str, Any] = {"hidden": [], "folded_ranges": {}, "ts": time.time()}
     if not session_id:
         return empty
     raw = read_secure(_state_path(session_id), max_bytes=2 * 1024 * 1024, max_age_s=STATE_TTL_SECS)
@@ -171,7 +131,6 @@ def load_shape_state(session_id: str) -> dict[str, Any]:
         obj = json.loads(raw)
         if not isinstance(obj, dict):
             return empty
-        seen = [str(x) for x in (obj.get("seen") or []) if isinstance(x, str)][-MAX_SEEN_HASHES:]
         hidden = [str(x) for x in (obj.get("hidden") or []) if isinstance(x, str)][-MAX_HIDDEN_HASHES:]
         fr_raw = obj.get("folded_ranges")
         fr: dict[str, list[list[int]]] = {}
@@ -190,7 +149,7 @@ def load_shape_state(session_id: str) -> dict[str, Any]:
                     ]
                     if clean_r:
                         fr[k] = clean_r
-        return {"seen": seen, "hidden": hidden, "folded_ranges": fr, "ts": float(obj.get("ts") or time.time())}
+        return {"hidden": hidden, "folded_ranges": fr, "ts": float(obj.get("ts") or time.time())}
     except Exception:
         return empty
 
@@ -199,7 +158,6 @@ def save_shape_state(session_id: str, state: dict[str, Any]) -> bool:
     if not session_id:
         return False
     payload = {
-        "seen": list(state.get("seen") or [])[-MAX_SEEN_HASHES:],
         "hidden": list(state.get("hidden") or [])[-MAX_HIDDEN_HASHES:],
         "folded_ranges": dict(list((state.get("folded_ranges") or {}).items())[-MAX_FOLDED_FILES:]),
         "ts": round(time.time(), 1),
@@ -301,7 +259,7 @@ def check_and_consume_read_reask(
 ) -> bool:
     """
     Returns True if `Read(file_path, start_line..end_line)` substantially overlaps a previously folded
-    range for that file in this session, and clears the folded range so Claude immediately gets raw text.
+    range for that file in this session, and clears that range so Claude immediately gets raw text.
     """
     if not session_id or not file_path:
         return False
@@ -339,19 +297,12 @@ def check_and_consume_read_reask(
 
 
 def is_content_reask(state: dict[str, Any], lines: list[str]) -> bool:
-    """
-    Returns True if a non-test tool output is a genuine re-ask of previously hidden content:
-      - >=45% of meaningful lines (min 10) match previously hidden lines, OR
-      - >=90% of meaningful lines match previously seen+hidden lines with >=12 hidden lines
-        (exact repeat of a previously folded output).
-    """
+    """Returns True if >=45% of meaningful lines (min 10) match previously hidden lines (re-ask)."""
     hidden_set = set(state.get("hidden") or [])
     if not hidden_set:
         return False
-    seen_set = set(state.get("seen") or [])
     meaningful = 0
     hidden_hits = 0
-    known_hits = 0
     for ln in lines:
         h = _norm_line_hash(ln)
         if not h:
@@ -359,14 +310,7 @@ def is_content_reask(state: dict[str, Any], lines: list[str]) -> bool:
         meaningful += 1
         if h in hidden_set:
             hidden_hits += 1
-            known_hits += 1
-        elif h in seen_set:
-            known_hits += 1
-    if meaningful < 10 or hidden_hits < 10:
-        return False
-    if (hidden_hits / meaningful) >= 0.45:
-        return True
-    return hidden_hits >= 12 and (known_hits / meaningful) >= 0.90
+    return meaningful >= 10 and hidden_hits >= 10 and (hidden_hits / meaningful) >= 0.45
 
 
 def update_shape_state(
@@ -377,34 +321,28 @@ def update_shape_state(
     folded_file_path: str = "",
     folded_range: tuple[int, int] | None = None,
     cwd: str = "",
-    exclude_pass_noise_from_hidden: bool = False,
 ) -> None:
-    """Atomically updates per-session seen/hidden line hashes and folded file ranges under `flock`."""
+    """Atomically updates per-session hidden line hashes and folded file ranges under `flock`."""
     if not session_id:
         return
-    shown_h = [h for h in (_norm_line_hash(ln) for ln in shown_lines) if h]
+    shown_set = {h for h in (_norm_line_hash(ln) for ln in shown_lines) if h}
     hidden_h: list[str] = []
     for ln in hidden_lines:
-        if exclude_pass_noise_from_hidden and _PASS_NOISE_RE.match(strip_ansi(ln)):
+        # Never treat passing test noise as hidden re-ask targets (so test re-runs stay folded cleanly)
+        if _PASS_NOISE_RE.match(strip_ansi(ln)):
             continue
         h = _norm_line_hash(ln)
-        if h:
+        if h and h not in shown_set:
             hidden_h.append(h)
     lock_fd = _acquire_state_lock(session_id)
     if lock_fd is None:
         return
     try:
         st = load_shape_state(session_id)
-        if shown_h:
-            st["seen"] = _append_bounded_unique(st["seen"], shown_h, MAX_SEEN_HASHES)
-        seen_set = set(st["seen"])
-        if st["hidden"]:
-            st["hidden"] = [h for h in st["hidden"] if h not in seen_set]
+        if shown_set and st["hidden"]:
+            st["hidden"] = [h for h in st["hidden"] if h not in shown_set]
         if hidden_h:
-            # Never re-insert lines already in `seen` into `hidden` (prevents fold<->raw oscillation!)
-            fresh_hidden = [h for h in hidden_h if h not in seen_set]
-            if fresh_hidden:
-                st["hidden"] = _append_bounded_unique(st["hidden"], fresh_hidden, MAX_HIDDEN_HASHES)
+            st["hidden"] = _append_bounded_unique(st["hidden"], hidden_h, MAX_HIDDEN_HASHES)
         if folded_file_path and folded_range is not None:
             key = _canon_file_key(folded_file_path, cwd=cwd)
             r0, r1 = max(1, int(folded_range[0])), max(1, int(folded_range[1]))
@@ -419,8 +357,8 @@ def update_shape_state(
 
 def save_spill_artifact(session_id: str, tool_name: str, raw_text: str) -> str:
     """
-    Saves verbatim raw tool output to `SPILL_DIR/<session_hash>/...txt` (`0600`) so hidden
-    lines remain 100% recoverable via `Read(<path>, offset, limit)`.
+    Saves exact line-addressable tool output to `SPILL_DIR/<session_hash>/...txt` (`0600`)
+    so hidden lines remain 100% recoverable via `Read(<path>, offset, limit)`.
     """
     if not session_id or not raw_text:
         return ""
@@ -462,7 +400,6 @@ def save_spill_artifact(session_id: str, tool_name: str, raw_text: str) -> str:
                 pass
         return ""
 
-    # Prune per-session spill count & total bytes (best-effort)
     try:
         entries: list[tuple[float, int, Path]] = []
         now = time.time()
@@ -538,58 +475,62 @@ def prune_expired_spills() -> None:
                 pass
 
 
-def is_test_or_lint_run(command: str, text: str) -> bool:
-    if command and _TEST_CMD_RE.search(command):
-        return True
-    return bool(_TEST_OUT_SIGN_RE.search(strip_ansi(text[:12000])))
+def _format_json_array_one_per_line(arr: list[Any], indent: str = "") -> list[str]:
+    """Renders each JSON array element as 1 atomic line (unless huge >1600 chars) for line-level attention."""
+    out = [f"{indent}["]
+    n = len(arr)
+    for i, item in enumerate(arr):
+        comma = "," if i + 1 < n else ""
+        compact = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
+        if len(compact) <= 1600:
+            out.append(f"{indent}  {compact}{comma}")
+        else:
+            pretty = json.dumps(item, indent=2, ensure_ascii=False)
+            p_lines = split_lines_lf(pretty)
+            for j, pl in enumerate(p_lines):
+                suf = comma if j + 1 == len(p_lines) else ""
+                out.append(f"{indent}  {pl}{suf}")
+    out.append(f"{indent}]")
+    return out
 
 
-def compute_test_run_pin_mask(lines: list[str]) -> list[bool]:
+def format_json_for_model(raw_text: str, *, min_chars: int = 6000) -> str | None:
     """
-    Pins failure blocks (-2/+6 context), stack traces, diffs, summaries, and tail 6 lines
-    100% verbatim for test/lint runs (ANSI-safe, handles pytest/cargo/jest/go test/mypy/tsc).
+    Formats compact/single-line JSON (`min_chars <= len <= 2 MiB`) so Sunbeam-1 `/v1/fold` can
+    score every record and field by attention instead of bypassing on line count:
+      - Top-level arrays (`[...]`): 1 compact JSON object per line (atomic record-level scoring!).
+      - Enveloped API objects (`{"items": [...], "meta": ...}`): 1 compact JSON object per line
+        for every large list field (`>= 12` items), preserving sibling envelope keys.
+      - General objects: `indent=2`.
     """
-    n = len(lines)
-    keep = [False] * n
-    in_fail = False
-    fail_streak = 0
-    pinned_fail_blocks = 0
-    max_fail_lines = max(24, int(n * 0.35))
-    fail_lines_used = 0
-    for i, raw_ln in enumerate(lines):
-        ln = strip_ansi(raw_ln)
-        if re.match(
-            r"^=+\s*(?:FAILURES|ERRORS)\s*=+$|^⎯+\s*Failed Tests|^FAIL\s|^\s*FAIL\s|"
-            r"^_{3,}\s+\S|^-{4}\s+\S.*stdout\s+-{4}$|^failures:$",
-            ln,
-        ):
-            in_fail = True
-            fail_streak = 0
-        elif re.match(
-            r"^=+\s*(?:short test summary|warnings summary|\d+\s+(?:passed|failed))|^\s*Test Files\s|^\s*Tests\s+\d",
-            ln,
-        ) or _PASS_NOISE_RE.match(ln):
-            in_fail = False
-        if in_fail:
-            fail_streak += 1
-            if fail_streak <= 45 and fail_lines_used < max_fail_lines:
-                if not keep[i]:
-                    keep[i] = True
-                    fail_lines_used += 1
-            else:
-                in_fail = False
-        if _DIFF_HEADER_RE.match(ln) or _SUMMARY_LINE_RE.search(ln):
-            keep[i] = True
-        if _FAIL_LINE_RE.search(ln) and not _PASS_NOISE_RE.match(ln) and not _PURE_WARNING_RE.match(ln):
-            if fail_lines_used < max_fail_lines and pinned_fail_blocks < 16:
-                pinned_fail_blocks += 1
-                for k in range(max(0, i - 2), min(n, i + 7)):
-                    if not keep[k]:
-                        keep[k] = True
-                        fail_lines_used += 1
-    for i in range(max(0, n - 6), n):
-        keep[i] = True
-    return keep
+    s = raw_text.strip()
+    if len(s) < min_chars or len(s) > MAX_JSON_FORMAT_BYTES or not s or s[0] not in "[{":
+        return None
+    try:
+        parsed = json.loads(s)
+        if isinstance(parsed, list) and len(parsed) >= 12:
+            formatted = "\n".join(_format_json_array_one_per_line(parsed))
+        elif isinstance(parsed, dict) and any(isinstance(v, list) and len(v) >= 12 for v in parsed.values()):
+            lines_out = ["{"]
+            items = list(parsed.items())
+            for idx, (k, v) in enumerate(items):
+                comma = "," if idx + 1 < len(items) else ""
+                k_json = json.dumps(k, ensure_ascii=False)
+                if isinstance(v, list) and len(v) >= 12:
+                    arr_lines = _format_json_array_one_per_line(v, indent="  ")
+                    lines_out.append(f"  {k_json}: {arr_lines[0].lstrip()}")
+                    lines_out.extend(arr_lines[1:-1])
+                    lines_out.append(f"{arr_lines[-1]}{comma}")
+                else:
+                    v_compact = json.dumps(v, ensure_ascii=False, separators=(",", ":"))
+                    lines_out.append(f"  {k_json}: {v_compact}{comma}")
+            lines_out.append("}")
+            formatted = "\n".join(lines_out)
+        else:
+            formatted = json.dumps(parsed, indent=2, ensure_ascii=False)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    return formatted if len(split_lines_lf(formatted)) >= 14 else None
 
 
 def _is_markdown_like(file_path: str, lines: list[str]) -> bool:
@@ -597,7 +538,6 @@ def _is_markdown_like(file_path: str, lines: list[str]) -> bool:
         ext = os.path.splitext(file_path)[1].lower()
         if ext:
             return ext in _MD_EXTS
-    # Heuristic when no file path: allow Markdown headings only if input doesn't look like Python/Shell/YAML
     code_markers = sum(
         1 for ln in lines[:80]
         if re.match(r"^\s*(?:def |class |import |from |#!/|export |function |pub fn |const )", ln)
@@ -613,8 +553,8 @@ def restore_structural_headers(
     tool_name: str = "",
 ) -> list[bool]:
     """
-    Ensures every kept line retains its enclosing `diff --git` / `+++` / `---` / `@@` hunk header,
-    Markdown `#`/`##`/`###` heading ancestry (on Markdown-like inputs), or `grep` file header.
+    Ensures every Sunbeam-selected line retains its enclosing `diff --git` / `+++` / `---` / `@@`
+    hunk header, Markdown `#` heading ancestry (on Markdown files), or `Grep` file header.
     """
     out = list(keep_mask)
     cur_diff_file: list[int] = []
@@ -658,16 +598,36 @@ def restore_structural_headers(
     return out
 
 
-def _cap_single_line(ln: str, max_line_chars: int, spill_path: str, orig_line_no: int | None) -> tuple[str, bool]:
-    if max_line_chars < 120 or len(ln) <= max_line_chars or ln.startswith("[Sunbeam ·") or ln.startswith("... ["):
+def _cap_pathological_line(ln: str, max_line_chars: int, spill_path: str, orig_line_no: int | None) -> tuple[str, bool]:
+    if max_line_chars < 400 or len(ln) <= max_line_chars or ln.startswith("[Sunbeam ·") or ln.startswith("... ["):
         return ln, False
-    keep_head = max(80, max_line_chars - 60)
+    keep_head = max(200, max_line_chars - 120)
     extra = len(ln) - keep_head
     if spill_path and orig_line_no is not None:
         return f"{ln[:keep_head]} … [+{extra} chars · Read({spill_path}, offset={orig_line_no}, limit=1)]", True
     if spill_path:
         return f"{ln[:keep_head]} … [+{extra} chars · Read({spill_path})]", True
     return f"{ln[:keep_head]} … [+{extra} chars truncated]", True
+
+
+def cap_long_lines(
+    text: str,
+    *,
+    max_line_chars: int = PATHOLOGICAL_LINE_CAP,
+    spill_path: str = "",
+    raw_offsets: bool = True,
+) -> tuple[str, int]:
+    """Caps only truly pathological single-line blobs (`> max_line_chars`, default 2000 chars)."""
+    if max_line_chars < 400 or not text:
+        return text, 0
+    out: list[str] = []
+    capped = 0
+    for idx, ln in enumerate(split_lines_lf(text), start=1):
+        new_ln, did = _cap_pathological_line(ln, max_line_chars, spill_path, idx if raw_offsets else None)
+        out.append(new_ln)
+        if did:
+            capped += 1
+    return "\n".join(out), capped
 
 
 def render_masked_lines(
@@ -677,12 +637,12 @@ def render_masked_lines(
     spill_path: str = "",
     start_line: int = 1,
     include_line_numbers: bool = False,
-    max_line_chars: int = DEFAULT_LINE_CAP,
+    max_line_chars: int = PATHOLOGICAL_LINE_CAP,
 ) -> tuple[str, list[str], list[str]]:
     """
-    Renders `lines` according to `keep_mask`, bridging 1–2 line gaps cleanly, capping >400-char
-    lines with exact 1-based raw spill offsets, and emitting counted fold markers for hidden runs >=3.
-    Returns `(rendered_text, shown_lines, hidden_lines)`.
+    Renders Sunbeam-selected `lines` according to `keep_mask`, bridging 1–2 line gaps cleanly,
+    capping only pathological >2000-char lines with exact 1-based spill offsets, and emitting
+    counted fold markers pointing to `spill_path` when present.
     """
     n = len(lines)
     mask = list(keep_mask)
@@ -708,7 +668,7 @@ def render_masked_lines(
             ln = lines[i]
             shown.append(ln)
             orig_ln = start_line + i
-            disp_ln, _ = _cap_single_line(ln, max_line_chars, spill_path, orig_ln if spill_path else None)
+            disp_ln, _ = _cap_pathological_line(ln, max_line_chars, spill_path, orig_ln if spill_path else None)
             out.append(f"{orig_ln}\u2192{disp_ln}" if include_line_numbers else disp_ln)
             i += 1
         else:
@@ -724,136 +684,6 @@ def render_masked_lines(
                 out.append(f"... [{count} lines folded · lines {s_off}-{s_off + count - 1}] ...")
             i = j
     return "\n".join(out), shown, hidden
-
-
-def collapse_already_seen(
-    lines: list[str],
-    seen_hashes: set[str],
-    *,
-    min_run: int = 6,
-) -> tuple[list[str], int, list[str]]:
-    """
-    Collapses contiguous runs (`>= min_run`) of lines whose normalized hashes are already in
-    `seen_hashes` into a single marker, while never collapsing structural headers or omission markers
-    and never erasing 100% of content.
-    Returns `(new_lines, collapsed_line_count, collapsed_lines)`.
-    """
-    if not seen_hashes or len(lines) < min_run:
-        return lines, 0, []
-    n = len(lines)
-    is_seen = [False] * n
-    for i, ln in enumerate(lines):
-        if ln.lstrip().startswith("... [") or _is_structural_line(ln):
-            continue
-        h = _norm_line_hash(ln)
-        if h and h in seen_hashes:
-            is_seen[i] = True
-
-    out: list[str] = []
-    collapsed = 0
-    collapsed_lines: list[str] = []
-    i = 0
-    while i < n:
-        if not is_seen[i]:
-            out.append(lines[i])
-            i += 1
-            continue
-        j = i
-        while j < n and is_seen[j]:
-            j += 1
-        run_len = j - i
-        if run_len >= min_run:
-            out.append(f"... [{run_len} unchanged lines already shown earlier] ...")
-            collapsed += run_len
-            collapsed_lines.extend(lines[i:j])
-        else:
-            out.extend(lines[i:j])
-        i = j
-    if collapsed > 0 and not any(ln.strip() and not ln.lstrip().startswith("... [") for ln in out):
-        return lines, 0, []
-    return out, collapsed, collapsed_lines
-
-
-def cap_long_lines(
-    text: str,
-    *,
-    max_line_chars: int = DEFAULT_LINE_CAP,
-    spill_path: str = "",
-    raw_offsets: bool = True,
-) -> tuple[str, int]:
-    """
-    Caps pathological single lines (`> max_line_chars`) while leaving normal lines and banners untouched.
-    Only emits `offset=N` when `raw_offsets=True` (1:1 alignment with `spill_path`).
-    Returns `(capped_text, num_capped_lines)`.
-    """
-    if max_line_chars < 120 or not text:
-        return text, 0
-    out: list[str] = []
-    capped = 0
-    for idx, ln in enumerate(split_lines_lf(text), start=1):
-        new_ln, did = _cap_single_line(ln, max_line_chars, spill_path, idx if raw_offsets else None)
-        out.append(new_ln)
-        if did:
-            capped += 1
-    return "\n".join(out), capped
-
-
-def compact_json_dump(raw_text: str, *, spill_path: str = "", min_chars: int = 8000, min_items: int = 20) -> str | None:
-    """
-    Losslessly compacts massive structured JSON arrays/objects (`min_chars <= len <= 2 MiB`)
-    keeping schema, first 3 items, last 2 items, and a pointer to `spill_path`, with strict
-    depth (`<=6`) and visited-node (`<=50k`) safety bounds.
-    """
-    s = raw_text.strip()
-    if len(s) < min_chars or len(s) > MAX_JSON_DUMP_BYTES or not s or s[0] not in "[{":
-        return None
-    try:
-        parsed = json.loads(s)
-    except Exception:
-        return None
-
-    nodes = 0
-
-    def _compact_node(node: Any, depth: int = 0) -> Any:
-        nonlocal nodes
-        nodes += 1
-        if nodes > MAX_JSON_COMPACT_NODES or depth > 6:
-            if isinstance(node, list):
-                return f"... [{len(node)} nested JSON items · Read({spill_path})]" if spill_path else f"... [{len(node)} nested JSON items]"
-            if isinstance(node, dict):
-                return f"... [nested JSON object with {len(node)} keys]"
-            if isinstance(node, str) and len(node) > 400:
-                return node[:320] + f" … [+{len(node) - 320} chars]"
-            return node
-        if isinstance(node, list) and len(node) >= min_items:
-            omitted = len(node) - 5
-            marker = (
-                f"... [{omitted} omitted JSON items · Read({spill_path})]"
-                if spill_path
-                else f"... [{omitted} omitted JSON items]"
-            )
-            return [_compact_node(x, depth + 1) for x in node[:3]] + [marker] + [_compact_node(x, depth + 1) for x in node[-2:]]
-        if isinstance(node, list):
-            return [_compact_node(x, depth + 1) for x in node]
-        if isinstance(node, dict):
-            if len(node) > 60:
-                items = list(node.items())
-                trimmed = {k: _compact_node(v, depth + 1) for k, v in items[:20]}
-                trimmed["__sunbeam_omitted_keys__"] = f"{len(items) - 20} more keys"
-                return trimmed
-            return {k: _compact_node(v, depth + 1) for k, v in node.items()}
-        if isinstance(node, str) and len(node) > 600:
-            return node[:400] + f" … [+{len(node) - 400} chars]"
-        return node
-
-    try:
-        compacted = _compact_node(parsed)
-        out = json.dumps(compacted, indent=2, ensure_ascii=False)
-    except (RecursionError, ValueError, TypeError):
-        return None
-    if len(out) >= int(len(raw_text) * 0.65):
-        return None
-    return out
 
 
 def keep_mask_from_fold_response(lines: list[str], res: dict[str, Any], budget: float) -> list[bool] | None:

@@ -70,14 +70,12 @@ from sunbeam_client import (  # noqa: E402
 )
 from sunbeam_config import load_effective_config  # noqa: E402
 from sunbeam_shape import (  # noqa: E402
+    PATHOLOGICAL_LINE_CAP,
     cap_long_lines,
     check_and_consume_read_reask,
     clear_shape_state,
-    collapse_already_seen,
-    compact_json_dump,
-    compute_test_run_pin_mask,
+    format_json_for_model,
     is_content_reask,
-    is_test_or_lint_run,
     keep_mask_from_fold_response,
     load_shape_state,
     prune_expired_spills,
@@ -444,13 +442,15 @@ def _fold_single_stream(
     cwd: str = "",
 ) -> tuple[str, int] | None:
     """
-    Stateful, domain-aware shaping pipeline for one tool-result stream:
+    Model-first shaping pipeline for one tool-result stream:
       1. Auto-expand on re-ask (overlapping folded Read range or >=45% previously hidden lines).
-      2. Zero-latency local shapers for short/minified outputs (JSON dumps, >400-char line blobs,
-         repeated already-seen runs) with verbatim spillback artifacts.
-      3. Sunbeam `/v1/fold` neural attention scoring fused with test/lint failure pinning,
-         structural header restoration (`diff --git`/`@@`, Markdown `#`, grep headers),
-         already-seen collapsing, 400-char line capping, and spillback pointers.
+      2. Pretty-print large compact JSON (>=6 KB) onto clean lines so Sunbeam-1 scores every item
+         and field by attention (instead of bypassing on line count or blind head/tail slicing).
+      3. Run Sunbeam-1 `/v1/fold` whenever `n_lines >= min_lines` (or expanded JSON >=20 lines),
+         preserving 1-based `N→code` line numbers for `Read`, diff/Markdown/Grep headers, and
+         verbatim `Read(<spill_path>, offset, limit)` spillback pointers for non-file tools.
+      4. Cap only truly pathological single-line blobs (>2,000 chars, e.g. base64/minified JS)
+         that cannot be line-scored.
     """
     if is_already_folded(raw_text):
         return None
@@ -461,60 +461,43 @@ def _fold_single_stream(
 
     shape_enabled = bool(cfg.get("stateful_shaping", True))
     is_non_file = tool_name != "Read"
-    is_test = shape_enabled and tool_name == "Bash" and is_test_or_lint_run(command, raw_text)
-    shape_st = load_shape_state(session_id) if (shape_enabled and session_id) else {"seen": [], "hidden": [], "folded_ranges": {}}
-    seen_set = set(shape_st.get("seen") or [])
+    shape_st = load_shape_state(session_id) if (shape_enabled and session_id) else {"hidden": [], "folded_ranges": {}}
 
-    # 1) Auto-expand on re-ask so Claude NEVER fights the compressor!
+    # 1) Auto-expand on re-ask so Claude NEVER fights the model!
     if shape_enabled and session_id:
         if tool_name == "Read" and file_path:
             if check_and_consume_read_reask(session_id, file_path, start_line, start_line + n_lines - 1, cwd=cwd):
                 _debug(cfg, f"auto-expand re-asked Read range on {file_path}")
                 update_shape_state(session_id, shown_lines=lines, hidden_lines=[], cwd=cwd)
                 return None
-        elif is_non_file and not is_test and is_content_reask(shape_st, lines):
+        elif is_non_file and is_content_reask(shape_st, lines):
             _debug(cfg, f"auto-expand re-asked {tool_name} output matching previously hidden lines")
             update_shape_state(session_id, shown_lines=lines, hidden_lines=[], cwd=cwd)
             return None
 
-    # 2) Zero-latency local shaping for short/minified outputs (e.g. 1-line 40KB JSON/JS or repeated output)
+    # 2) Model-first prep for short-line-count outputs:
+    #    - Pretty-print compact JSON (>=6KB) so Sunbeam-1 scores EVERY JSON item/field by attention!
+    #    - Otherwise only cap truly pathological >2,000-char single-line blobs (base64 / minified JS).
+    work_text = raw_text
+    work_lines = lines
+    work_n_lines = n_lines
+    formatted_json = False
+
     if n_lines < min_lines:
-        if shape_enabled:
-            has_long_blob = len(raw_text) >= 4000 and any(len(ln) > 400 for ln in lines)
-            if is_non_file and len(raw_text) >= 8000 and raw_text.lstrip()[:1] in "[{":
-                spill_p = save_spill_artifact(session_id, tool_name, raw_text) if session_id else ""
-                j_out = compact_json_dump(raw_text, spill_path=spill_p)
-                if j_out is not None and len(j_out) < len(raw_text):
-                    banner = f"[Sunbeam · {tool_name} · JSON dump compacted (-{100.0 * (1.0 - len(j_out) / len(raw_text)):.0f}%)"
-                    if spill_p:
-                        banner += f" · Read({spill_p}) for full JSON"
-                    banner += "]"
-                    shaped_j = f"{banner}\n{j_out}"
-                    if len(shaped_j) < len(raw_text):
-                        j_lines = split_lines_lf(j_out)
-                        update_shape_state(session_id, shown_lines=j_lines, hidden_lines=lines, cwd=cwd)
-                        _record_stat({
-                            "ts": round(time.time(), 1),
-                            "event": "post_tool",
-                            "tool": tool_name,
-                            "n_lines": n_lines,
-                            "n_kept": len(j_lines),
-                            "compression_pct": round(100.0 * (1.0 - len(shaped_j) / len(raw_text)), 1),
-                            "est_tokens_saved": max(0, (len(raw_text) - len(shaped_j)) // 4),
-                            "pressure_mode": pressure_mode,
-                            "tier": "json_dump",
-                            "effort": "local",
-                            "latency_ms": 1.0,
-                            "tokens_in": 0,
-                            "cached_tokens": 0,
-                        })
-                        return shaped_j, len(split_lines_lf(shaped_j))
-                unlink_spill_artifact(spill_p)
-            if has_long_blob:
+        if shape_enabled and is_non_file and len(raw_text) >= 6000:
+            pretty = format_json_for_model(raw_text, min_chars=6000)
+            if pretty is not None:
+                work_text = pretty
+                work_lines = split_lines_lf(pretty)
+                work_n_lines = len(work_lines)
+                formatted_json = True
+
+        if not formatted_json:
+            if shape_enabled and len(raw_text) >= 4000 and any(len(ln) > PATHOLOGICAL_LINE_CAP for ln in lines):
                 spill_p = save_spill_artifact(session_id, tool_name, raw_text) if (is_non_file and session_id) else ""
-                capped, n_cap = cap_long_lines(raw_text, max_line_chars=400, spill_path=spill_p, raw_offsets=True)
+                capped, n_cap = cap_long_lines(raw_text, max_line_chars=PATHOLOGICAL_LINE_CAP, spill_path=spill_p, raw_offsets=True)
                 if n_cap > 0 and len(capped) < int(len(raw_text) * 0.85):
-                    banner = f"[Sunbeam · {tool_name} · capped {n_cap} long line(s)"
+                    banner = f"[Sunbeam · {tool_name} · capped {n_cap} huge line(s)"
                     if spill_p:
                         banner += f" · Read({spill_p}) for full text"
                     banner += "]"
@@ -524,7 +507,7 @@ def _fold_single_stream(
                         update_shape_state(
                             session_id,
                             shown_lines=split_lines_lf(capped),
-                            hidden_lines=[ln for ln in lines if len(ln) > 400],
+                            hidden_lines=[ln for ln in lines if len(ln) > PATHOLOGICAL_LINE_CAP],
                             folded_file_path=file_path if f_range else "",
                             folded_range=f_range,
                             cwd=cwd,
@@ -546,52 +529,17 @@ def _fold_single_stream(
                         })
                         return out_c, len(split_lines_lf(out_c))
                 unlink_spill_artifact(spill_p)
-            # Only dedup short non-file tool outputs (short Read re-reads are intentional post-edit checks)
-            if is_non_file and seen_set and n_lines >= 12:
-                dedup_lines, n_col, col_lines = collapse_already_seen(lines, seen_set, min_run=6)
-                if n_col >= 12:
-                    dedup_text = "\n".join(dedup_lines)
-                    if len(dedup_text) < int(len(raw_text) * 0.72):
-                        spill_p = save_spill_artifact(session_id, tool_name, raw_text) if session_id else ""
-                        sp_hint = f" · Read({spill_p}) for full text" if spill_p else ""
-                        banner = f"[Sunbeam · {tool_name} · collapsed {n_col}/{n_lines} repeated lines already shown earlier{sp_hint}]"
-                        out_d = f"{banner}\n{dedup_text}"
-                        if len(out_d) < len(raw_text):
-                            update_shape_state(
-                                session_id,
-                                shown_lines=dedup_lines,
-                                hidden_lines=col_lines,
-                                cwd=cwd,
-                                exclude_pass_noise_from_hidden=is_test,
-                            )
-                            _record_stat({
-                                "ts": round(time.time(), 1),
-                                "event": "post_tool",
-                                "tool": tool_name,
-                                "n_lines": n_lines,
-                                "n_kept": max(0, n_lines - n_col),
-                                "compression_pct": round(100.0 * (1.0 - len(out_d) / len(raw_text)), 1),
-                                "est_tokens_saved": max(0, (len(raw_text) - len(out_d)) // 4),
-                                "pressure_mode": pressure_mode,
-                                "tier": "dedup",
-                                "effort": "local",
-                                "latency_ms": 1.0,
-                                "tokens_in": 0,
-                                "cached_tokens": 0,
-                            })
-                            return out_d, len(split_lines_lf(out_d))
-                        unlink_spill_artifact(spill_p)
-            if session_id:
+            if shape_enabled and session_id:
                 update_shape_state(session_id, shown_lines=lines, hidden_lines=[], cwd=cwd)
-        return None
+            return None
 
-    # 3) Full Sunbeam `/v1/fold` scoring + domain shapers + spillback
+    # 3) Sunbeam-1 `/v1/fold` neural attention scoring + verbatim spillback
     effort = str(cfg["effort"])
     timeout_s = max(1.0, float(cfg["timeout_ms"]) / 1000.0)
     try:
         res = call_sunbeam_fold(
             base_url=str(cfg["url"]),
-            document=raw_text,
+            document=work_text,
             query=query,
             effort=effort,
             budget=budget,
@@ -613,61 +561,37 @@ def _fold_single_stream(
     tier = str(res.get("abstention_tier") or "hit")
     lat_ms = max(0.0, float(res.get("latency_ms") or 0.0))
     pressure_tag = " · adaptive" if pressure_mode else ""
-    spill_path = save_spill_artifact(session_id, tool_name, raw_text) if (shape_enabled and is_non_file and session_id) else ""
+    spill_path = save_spill_artifact(session_id, tool_name, work_text) if (shape_enabled and is_non_file and session_id) else ""
 
     shown_lines: list[str] = []
     hidden_lines: list[str] = []
     used_mask = False
 
-    if (tier == "no_hits" or n_kept == 0) and not allow_empty_abstention and not is_test:
-        folded, n_kept = _render_low_conf_preview(lines, res, budget)
+    if (tier == "no_hits" or n_kept == 0) and not allow_empty_abstention:
+        folded, n_kept = _render_low_conf_preview(work_lines, res, budget)
         tier = "preview"
-    elif shape_enabled and (tier != "no_hits" or is_test):
-        if is_test and (tier == "no_hits" or n_kept == 0):
-            k_mask: list[bool] | None = [False] * n_lines
-        else:
-            k_mask = keep_mask_from_fold_response(lines, res, budget)
-            if k_mask is None and is_test:
-                k_mask = [False] * n_lines
+    elif shape_enabled and tier != "no_hits":
+        k_mask = keep_mask_from_fold_response(work_lines, res, budget)
         if k_mask is not None:
-            if is_test:
-                pin_mask = compute_test_run_pin_mask(lines)
-                k_mask = [a or b for a, b in zip(k_mask, pin_mask)]
-                tier = "test_shaped"
-            k_mask = restore_structural_headers(lines, k_mask, file_path=file_path, tool_name=tool_name)
+            k_mask = restore_structural_headers(work_lines, k_mask, file_path=file_path, tool_name=tool_name)
             folded, shown_lines, hidden_lines = render_masked_lines(
-                lines,
+                work_lines,
                 k_mask,
                 spill_path=spill_path,
                 start_line=start_line,
                 include_line_numbers=(tool_name == "Read"),
-                max_line_chars=400,
+                max_line_chars=PATHOLOGICAL_LINE_CAP,
             )
             n_kept = len(shown_lines)
             used_mask = True
 
-    if shape_enabled and folded and tier not in ("no_hits", "preview"):
-        # Collapse any contiguous repeated lines already in context; only run post-fold line cap when not already masked
-        f_lines = split_lines_lf(folded)
-        if seen_set:
-            f_lines, n_col_post, col_post = collapse_already_seen(f_lines, seen_set, min_run=5)
-            if n_col_post > 0:
-                n_kept = max(0, n_kept - n_col_post)
-                hidden_lines.extend(col_post)
-        if used_mask:
-            folded = "\n".join(f_lines)
-        else:
-            folded, _ = cap_long_lines("\n".join(f_lines), max_line_chars=400, spill_path=spill_path, raw_offsets=False)
-            shown_lines = f_lines
-            shown_set = set(shown_lines)
-            hidden_lines = [ln for ln in lines if ln not in shown_set]
-    elif shape_enabled and folded and tier == "preview":
-        folded, _ = cap_long_lines(folded, max_line_chars=400, spill_path=spill_path, raw_offsets=False)
+    if shape_enabled and folded and tier != "no_hits" and not used_mask:
+        folded, _ = cap_long_lines(folded, max_line_chars=PATHOLOGICAL_LINE_CAP, spill_path=spill_path, raw_offsets=False)
         shown_lines = split_lines_lf(folded)
         shown_set = set(shown_lines)
-        hidden_lines = [ln for ln in lines if ln not in shown_set]
+        hidden_lines = [ln for ln in work_lines if ln not in shown_set]
 
-    comp_pct = max(0.0, round(100.0 * (1.0 - (min(n_kept, n_lines) / max(n_lines, 1))), 1))
+    comp_pct = max(0.0, round(100.0 * (1.0 - (min(n_kept, work_n_lines) / max(work_n_lines, 1))), 1))
 
     if tier == "no_hits":
         if spill_path:
@@ -676,8 +600,8 @@ def _fold_single_stream(
             hint = "Re-run Read with offset/limit if you need raw lines."
         else:
             hint = "Narrow the command/pattern if you need specific lines."
-        folded_text = f"[Sunbeam · {tool_name} · 0/{n_lines} relevant lines · {effort} · {lat_ms:.0f}ms · {hint}]"
-        hidden_lines = list(lines)
+        folded_text = f"[Sunbeam · {tool_name} · 0/{work_n_lines} relevant lines · {effort} · {lat_ms:.0f}ms · {hint}]"
+        hidden_lines = list(work_lines)
     else:
         if spill_path:
             zoom_hint = f" · Read({spill_path}, offset, limit) to inspect hidden lines"
@@ -687,7 +611,7 @@ def _fold_single_stream(
             zoom_hint = ""
         tier_tag = f" · {tier}" if tier != "hit" else ""
         banner = (
-            f"[Sunbeam · {tool_name} · {n_kept}/{n_lines} lines (-{comp_pct:.1f}%)"
+            f"[Sunbeam · {tool_name} · {n_kept}/{work_n_lines} lines (-{comp_pct:.1f}%)"
             f"{tier_tag}{pressure_tag} · {effort} · {lat_ms:.0f}ms{zoom_hint}]"
         )
         folded_text = f"{banner}\n{folded}"
@@ -708,7 +632,6 @@ def _fold_single_stream(
             folded_file_path=file_path if f_range else "",
             folded_range=f_range,
             cwd=cwd,
-            exclude_pass_noise_from_hidden=is_test,
         )
 
     est_tokens_saved = max(0, int((len(raw_text) - len(folded_text)) / 4))
@@ -716,7 +639,7 @@ def _fold_single_stream(
         "ts": round(time.time(), 1),
         "event": "post_tool",
         "tool": tool_name,
-        "n_lines": n_lines,
+        "n_lines": work_n_lines,
         "n_kept": n_kept,
         "compression_pct": comp_pct,
         "est_tokens_saved": est_tokens_saved,

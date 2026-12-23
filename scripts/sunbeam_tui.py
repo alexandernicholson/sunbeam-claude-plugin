@@ -448,7 +448,7 @@ def _draw_settings(
             row_txt = f"Model Effort:     {cfg.get('effort')}  (click/Enter to cycle){ov_s}"
         elif act == "toggle_stateful_shaping":
             ov_s = f" [{ov['stateful_shaping']}]" if "stateful_shaping" in ov else ""
-            row_txt = f"[{'x' if cfg.get('stateful_shaping', True) else ' '}] Stateful Tool Shaping (dedup, re-ask, spills){ov_s}"
+            row_txt = f"[{'x' if cfg.get('stateful_shaping', True) else ' '}] Model-First Shaping (re-ask expand, JSON→model, spills){ov_s}"
         elif act == "toggle_anchor":
             ov_s = f" [{ov['compact_anchor']}]" if "compact_anchor" in ov else ""
             row_txt = f"[{'x' if cfg.get('compact_anchor') else ' '}] PreCompact Anchor ({_fmt_pct(_safe_float(cfg.get('compact_budget'), 0.18))}){ov_s}"

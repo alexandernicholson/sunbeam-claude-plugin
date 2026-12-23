@@ -1,7 +1,7 @@
 {
   "name": "sunbeam",
-  "version": "0.8.0",
-  "description": "Full-stack attention-trained context folding for Claude Code: stateful cross-call tool shaping (dedup, re-ask auto-expand, test/JSON/diff shapers, spillback), deterministic supersedeReads + Dual-Probe Spotlight compaction, early lossless auto-shake, 2-stage semantic sunbeam_find, zero-wrapper instant in-place reload, native UI/TUI, 6 MCP tools, and sunbeam-scout.",
+  "version": "0.8.1",
+  "description": "Model-first attention-trained context folding for Claude Code: Sunbeam-1 PostToolUse folding (JSON-to-model, re-ask auto-expand, verbatim spillback, diff headers), deterministic supersedeReads + Dual-Probe Spotlight compaction, early lossless auto-shake, 2-stage semantic sunbeam_find, zero-wrapper instant in-place reload, native UI/TUI, 6 MCP tools, and sunbeam-scout.",
   "icon": ".claude-plugin/icon.png",
   "author": {
     "name": "Alexander Nicholson",

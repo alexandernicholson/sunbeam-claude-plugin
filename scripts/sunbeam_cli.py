@@ -484,7 +484,7 @@ def render_status(
     )
     lines.extend(b.row_wrap("Compact Anchor", anchor_s))
     shaping_s = (
-        "● On (dedup, re-ask expand, test/JSON/diff shapers, spills)"
+        "● On (model-first · re-ask expand, JSON→model, diff headers, spills)"
         if cfg.get("stateful_shaping", True)
         else "○ Off"
     )
@@ -661,7 +661,7 @@ def render_config_show(
         b.row("Min Lines", _tag("min_lines", f"{cfg['min_lines']} lines")),
         b.row(
             "Stateful Shaping",
-            _tag("stateful_shaping", "● On (dedup, re-ask, spills)" if cfg.get("stateful_shaping", True) else "○ Off"),
+            _tag("stateful_shaping", "● On (model-first, re-ask, spills)" if cfg.get("stateful_shaping", True) else "○ Off"),
         ),
         *b.row_wrap("Min Context", _tag("min_context_tokens", f"{_fmt_tok(cfg['min_context_tokens'])} tok (0 = always)")),
         *b.row_wrap(
