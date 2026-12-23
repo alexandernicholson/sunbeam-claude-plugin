@@ -1,6 +1,6 @@
 {
   "name": "sunbeam",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Full-stack attention-trained context folding for Claude Code: zero-wrapper instant in-place reload for compact/shake/restore, proactive auto-compact at 20% below autocompact window, manual /compact replacement, native /plugin userConfig, live statusLine, zero-LLM commands, mouse-enabled TUI, 5 MCP tools, and sunbeam-scout.",
   "icon": ".claude-plugin/icon.png",
   "author": {

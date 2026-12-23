@@ -376,6 +376,46 @@ class TestSunbeamReloadV05(unittest.TestCase):
                 self.assertEqual(rc_auto, 0)
                 self.assertFalse(m_rel.called)
 
+                # `/compact --native` 1-shot escape hatch must return 0 (runs native LLM /compact!)
+                m_rel.reset_mock()
+                rc_nat = sunbeam_hook.handle_pre_compact(
+                    {
+                        "trigger": "manual",
+                        "session_id": sid,
+                        "transcript_path": str(tp),
+                        "custom_instructions": "--native focus on architecture",
+                    }
+                )
+                self.assertEqual(rc_nat, 0)
+                self.assertFalse(m_rel.called)
+
+                # Normal phrase containing "native" (e.g. "react native bug") must NOT falsely trigger bypass!
+                m_rel.reset_mock()
+                with mock.patch.object(sys, "stderr", io.StringIO()):
+                    rc_rn = sunbeam_hook.handle_pre_compact(
+                        {
+                            "trigger": "manual",
+                            "session_id": sid,
+                            "transcript_path": str(tp),
+                            "custom_instructions": "preserve the react native build error",
+                        }
+                    )
+                self.assertEqual(rc_rn, 2)
+                self.assertTrue(m_rel.called)
+
+                # Unshrinkable session (tiny earlier turns, giant last 3 turns) fails open (<12% savings)
+                sid_bigtail = str(uuid.uuid4())
+                tp_bigtail = _make_large_transcript(self.proj_dir, sid_bigtail, lines_per_turn=5)
+                before_bt = set(self.proj_dir.glob("*.jsonl"))
+                m_rel.reset_mock()
+                rc_bt = sunbeam_hook.handle_pre_compact(
+                    {"trigger": "manual", "session_id": sid_bigtail, "transcript_path": str(tp_bigtail)}
+                )
+                self.assertEqual(rc_bt, 0)
+                self.assertFalse(m_rel.called)
+                # Orphan fork must be cleaned up on fail-open
+                self.assertEqual(set(self.proj_dir.glob("*.jsonl")), before_bt)
+
         # Offline server must fail open (return 0) so native /compact still works!
         with _CountingFoldServer(fail=True) as dead_srv:
             os.environ["SUNBEAM_URL"] = dead_srv.url
@@ -439,6 +479,56 @@ class TestSunbeamReloadV05(unittest.TestCase):
                     sunbeam_hook.handle_stop({"session_id": sid_tiny, "transcript_path": str(tp_tiny), "cwd": "/tmp/demo"})
                 )
             self.assertEqual(set(self.proj_dir.glob("*.jsonl")), before_files)
+
+            # Tier-1 Shake-first on Stop: when bulky old tool dumps are >=20% & >=40k savable,
+            # auto-shake runs FIRST (0 conversation turns dropped!) instead of compact_session!
+            sid_sh = str(uuid.uuid4())
+            tp_sh = self.proj_dir / f"{sid_sh}.jsonl"
+            sh_rows = []
+            prev = None
+            for t in range(5):
+                u_id, a_id, tr_id = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+                tu_id = f"toolu_{t}"
+                sh_rows.append({
+                    "type": "user", "uuid": u_id, "parentUuid": prev, "sessionId": sid_sh, "cwd": "/tmp/demo",
+                    "isSidechain": False, "timestamp": f"2026-12-23T08:1{t}:00.000Z",
+                    "message": {"role": "user", "content": f"Inspect big log {t}"},
+                })
+                sh_rows.append({
+                    "type": "assistant", "uuid": a_id, "parentUuid": u_id, "sessionId": sid_sh, "cwd": "/tmp/demo",
+                    "isSidechain": False, "timestamp": f"2026-12-23T08:1{t}:01.000Z",
+                    "message": {
+                        "role": "assistant", "model": "claude-opus-4-7[1m]",
+                        "usage": {"input_tokens": 700_000 if t == 4 else 100_000, "output_tokens": 200},
+                        "content": [{"type": "tool_use", "id": tu_id, "name": "Bash", "input": {"command": f"cat log_{t}.txt"}}],
+                    },
+                })
+                huge_log = "\n".join(f"2026-12-23 log line {i}: verbose diagnostic output for module_{t}" for i in range(6000)) if t < 2 else "short ok"
+                sh_rows.append({
+                    "type": "user", "uuid": tr_id, "parentUuid": a_id, "sessionId": sid_sh, "cwd": "/tmp/demo",
+                    "isSidechain": False, "timestamp": f"2026-12-23T08:1{t}:02.000Z",
+                    "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tu_id, "content": huge_log}]},
+                })
+                prev = tr_id
+            tp_sh.write_text("\n".join(json.dumps(r) for r in sh_rows) + "\n", encoding="utf-8")
+            with mock.patch("shutil.which", return_value="/usr/bin/hc"), mock.patch.object(
+                sunbeam_reload,
+                "schedule_reload",
+                return_value={"scheduled": True, "backend": "hc", "in_place": True, "copied": False, "label": "Herdr (hc:t4z) in-place"},
+            ) as m_sh_rel:
+                out_sh = sunbeam_hook.handle_stop(
+                    {"session_id": sid_sh, "transcript_path": str(tp_sh), "cwd": "/tmp/demo", "stop_hook_active": False}
+                )
+                self.assertIsInstance(out_sh, dict)
+                self.assertIn("Sunbeam Auto-Shake", out_sh["systemMessage"])
+                self.assertIn("0 turns dropped", out_sh["systemMessage"])
+                self.assertTrue(m_sh_rel.called)
+
+            # Verify OMP-parity compact_max_chars defaults (256k balanced, k/m coercion up to 1M)
+            cfg_def, _ = sunbeam_config.load_effective_config()
+            self.assertEqual(cfg_def["compact_max_chars"], 256_000)
+            self.assertEqual(cfg_def["compact_keep_recent_turns"], 3)
+            self.assertEqual(sunbeam_config.coerce_value("compact_max_chars", "400k"), 400_000)
 
             # Without Tier-1 in-place backend (e.g. only shell_wrapper), Stop NEVER kills Claude!
             os.environ.pop("HC_TERMINAL_ID", None)

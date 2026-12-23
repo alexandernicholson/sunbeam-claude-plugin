@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 USER_AGENT = f"sunbeam-claude-plugin/{VERSION}"
 
 CONFIG_DIR = Path.home() / ".config" / "sunbeam-claude-plugin"
@@ -38,8 +38,8 @@ PRESETS: dict[str, dict[str, Any]] = {
         "high_context_min_lines": 60,
         "compact_anchor": True,
         "compact_budget": 0.18,
-        "compact_max_chars": 18000,
-        "compact_keep_recent_turns": 2,
+        "compact_max_chars": 256000,
+        "compact_keep_recent_turns": 3,
         "shake_on_exit": True,
         "shake_min_context_tokens": 80000,
         "shake_budget": 0.22,
@@ -60,8 +60,8 @@ PRESETS: dict[str, dict[str, Any]] = {
         "high_context_min_lines": 40,
         "compact_anchor": True,
         "compact_budget": 0.12,
-        "compact_max_chars": 12000,
-        "compact_keep_recent_turns": 1,
+        "compact_max_chars": 128000,
+        "compact_keep_recent_turns": 2,
         "shake_on_exit": True,
         "shake_min_context_tokens": 48000,
         "shake_budget": 0.14,
@@ -82,8 +82,8 @@ PRESETS: dict[str, dict[str, Any]] = {
         "high_context_min_lines": 80,
         "compact_anchor": True,
         "compact_budget": 0.18,
-        "compact_max_chars": 18000,
-        "compact_keep_recent_turns": 3,
+        "compact_max_chars": 256000,
+        "compact_keep_recent_turns": 4,
         "shake_on_exit": False,
         "shake_min_context_tokens": 120000,
         "shake_budget": 0.28,
@@ -104,8 +104,8 @@ PRESETS: dict[str, dict[str, Any]] = {
         "high_context_min_lines": 60,
         "compact_anchor": True,
         "compact_budget": 0.18,
-        "compact_max_chars": 18000,
-        "compact_keep_recent_turns": 2,
+        "compact_max_chars": 256000,
+        "compact_keep_recent_turns": 3,
         "shake_on_exit": False,
         "shake_min_context_tokens": 80000,
         "shake_budget": 0.22,
@@ -475,9 +475,17 @@ def coerce_value(key: str, raw: Any) -> Any:
             raise ValueError(f"{key} must be 0 (auto) or between 32000 and 4000000")
         return v
     if key == "compact_max_chars":
-        v = int(_finite_float(raw, key))
-        if v < 1000 or v > 100000:
-            raise ValueError("compact_max_chars must be between 1000 and 100000")
+        if isinstance(raw, bool):
+            raise ValueError("compact_max_chars must be an integer between 1000 and 1000000")
+        s = str(raw).strip().lower()
+        if s.endswith("m"):
+            v = int(_finite_float(s[:-1], key) * 1_000_000)
+        elif s.endswith("k"):
+            v = int(_finite_float(s[:-1], key) * 1000)
+        else:
+            v = int(_finite_float(s, key))
+        if v < 1000 or v > 1_000_000:
+            raise ValueError("compact_max_chars must be between 1000 and 1000000")
         return v
     if key == "timeout_ms":
         v = int(_finite_float(raw, key))

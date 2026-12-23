@@ -1278,7 +1278,17 @@ def compact_session(
     cfg, _ = load_effective_config()
     eff_keep = int(cfg["compact_keep_recent_turns"] if keep_recent_turns is None else keep_recent_turns)
     eff_budget = float(cfg["compact_budget"] if budget is None else budget)
-    max_chars = int(cfg["compact_max_chars"])
+    cfg_max_chars = int(cfg["compact_max_chars"])
+    # Scale verbatim compact budget cleanly by context window (OMP parity: 256k chars / ~64k tok on 1M,
+    # capped at 128k chars / ~32k tok on <=250k windows unless user lowered compact_max_chars further).
+    try:
+        from sunbeam_reload import _infer_context_window_from_transcript, load_context_window_hint  # noqa: E402
+
+        ctx_w = load_context_window_hint(session_id=orig_sid) or _infer_context_window_from_transcript(str(path)) or 200_000
+    except Exception:
+        ctx_w = 200_000
+    window_cap_chars = 256_000 if ctx_w >= 500_000 else min(128_000, max(32_000, int(ctx_w * 0.16) * 4))
+    max_chars = min(cfg_max_chars, window_cap_chars) if cfg_max_chars == 256_000 else cfg_max_chars
     effort = str(cfg["effort"])
     req_timeout = max(30.0, min(45.0, float(cfg["timeout_ms"]) / 1000.0))
 
@@ -1302,11 +1312,13 @@ def compact_session(
 
     folded_chunks: list[str] = []
     if doc_text.strip():
-        # 20k-char chunks (~5-6k tok) avoid O(N^2) prefill slowdowns and proxy gateway timeouts
+        # 20k-char chunks (~5-6k tok) avoid O(N^2) prefill slowdowns and proxy gateway timeouts;
+        # scan up to 16 chunks (320k chars) so middle-of-session evidence is preserved on 1M runs.
         chunks = _split_lines_into_chunks(doc_text, max_chunk_chars=20_000)
-        if len(chunks) > 8:
-            chunks = [chunks[0], *chunks[-7:]]
-        per_chunk_cap = max(1200, (max_chars - 200 * len(chunks)) // max(1, len(chunks)))
+        if len(chunks) > 16:
+            chunks = [chunks[0], *chunks[-15:]]
+        chunk_floor = min(4000, max(500, max_chars // max(1, len(chunks))))
+        per_chunk_cap = max(chunk_floor, (max_chars - 200 * len(chunks)) // max(1, len(chunks)))
         folded_by_idx: list[str | None] = [None] * len(chunks)
 
         def _fold_compact_chunk(idx: int) -> tuple[int, str]:

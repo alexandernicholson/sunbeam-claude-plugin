@@ -41,7 +41,7 @@
           {
             "type": "command",
             "command": "PYTHONSAFEPATH=1 python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/sunbeam_hook.py\" stop",
-            "timeout": 90
+            "timeout": 110
           }
         ]
       }

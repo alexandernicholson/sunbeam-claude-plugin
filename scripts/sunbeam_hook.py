@@ -28,6 +28,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -873,8 +874,14 @@ def handle_pre_compact(event: dict[str, Any]) -> int:
     trigger = str(event.get("trigger") or "").strip().lower()
     custom_inst = str(event.get("custom_instructions") or "").strip()
 
+    want_native = (
+        custom_inst.lower() == "native"
+        or bool(re.search(r"(?:^|\s)--native(?:\s|$)", custom_inst, re.IGNORECASE))
+    )
+
     if (
         trigger == "manual"
+        and not want_native
         and cfg.get("replace_manual_compact", True)
         and cfg.get("auto_reload", True)
         and isinstance(tp, str)
@@ -896,7 +903,9 @@ def handle_pre_compact(event: dict[str, Any]) -> int:
                 chain_t = int(res.get("chain_msg_tokens") or pre_t)
                 post_t = int(res.get("post_tokens") or 0)
                 new_sid = str(res.get("new_session_id") or "")
-                if res.get("ok") and new_sid and post_t < chain_t:
+                msg_saved = max(0, chain_t - post_t)
+                msg_pct = (100.0 * msg_saved / chain_t) if chain_t > 0 else 0.0
+                if res.get("ok") and new_sid and msg_pct >= 12.0 and msg_saved >= 500:
                     saved = max(0, pre_t - post_t)
                     pct = (100.0 * saved / pre_t) if pre_t > 0 else 0.0
                     summary = (
@@ -913,7 +922,7 @@ def handle_pre_compact(event: dict[str, Any]) -> int:
                     if rel.get("scheduled"):
                         sys.stderr.write(f"☀ {summary} · switching via {rel['label']} (/resume {new_sid})...\n")
                         return 2
-                # Clean up unused fork if we didn't switch into it
+                # Clean up unused fork if savings <12% or reload didn't schedule (fail open to native /compact)
                 fp = res.get("fork_path")
                 if isinstance(fp, str) and fp:
                     try:
@@ -932,13 +941,14 @@ def handle_pre_compact(event: dict[str, Any]) -> int:
 
     if not isinstance(tp, str) or not tp.strip():
         return 0
-    # Cap PreCompact anchor input to 24k chars (~6k tok) so it always finishes well inside hook timeout
-    doc, latest_user = extract_transcript_lines(tp, max_chars=24_000)
+    # Cap PreCompact anchor input to 48k chars (~12k tok) so it stays fast while preserving rich anchor evidence
+    doc, latest_user = extract_transcript_lines(tp, max_chars=48_000)
     if not doc or (len(doc.splitlines()) < 20 and len(doc) < 3000):
         return 0
 
     user_prompt = _load_session_prompt(session_id) or latest_user
-    q_parts = [p for p in (custom_inst, user_prompt) if p]
+    clean_inst = "" if custom_inst.lower() == "native" else re.sub(r"(?:^|\s)--native(?:\s|$)", " ", custom_inst, flags=re.IGNORECASE).strip()
+    q_parts = [p for p in (clean_inst, user_prompt) if p]
     q_parts.append(
         "Preserve exact file paths, function/class definitions, key decisions, errors, stack traces, and active edits."
     )
@@ -965,7 +975,7 @@ def handle_pre_compact(event: dict[str, Any]) -> int:
     folded = res.get("folded_document")
     if not isinstance(folded, str) or not folded.strip():
         return 0
-    max_chars = int(cfg.get("compact_max_chars", 18000))
+    max_chars = min(int(cfg.get("compact_max_chars", 256000)), 64_000)
     if len(folded) > max_chars:
         cut = folded.rfind("\n", 0, max_chars)
         folded = folded[: cut if cut > max_chars // 2 else max_chars] + "\n... [anchor truncated to compact_max_chars] ..."
@@ -1064,9 +1074,52 @@ def handle_stop(event: dict[str, Any]) -> dict[str, Any] | None:
                 pass
 
     try:
-        from sunbeam_shake import compact_session  # noqa: E402
+        from sunbeam_shake import compact_session, shake_session  # noqa: E402
 
-        res = compact_session(Path(tp), timeout_total_s=60.0)
+        tp_path = Path(tp)
+        stop_deadline = time.monotonic() + 92.0
+        # Tier 1: Lossless-conversation Shake FIRST (0 turns dropped — folds bulky historical tool dumps!)
+        # Fast local estimate (<15ms, 0 network calls) checks if Shake can reclaim >=20% & >=40k tokens.
+        try:
+            est = shake_session(tp_path, mode="estimate")
+            savable = int(est.get("est_tokens_savable") or 0)
+            if savable >= max(40_000, int(cur_tok * 0.20)):
+                sh_rem = max(10.0, min(35.0, stop_deadline - time.monotonic() - 40.0))
+                sh_res = shake_session(tp_path, mode="fork", timeout_total_s=sh_rem)
+                sh_sid = str(sh_res.get("new_session_id") or "")
+                sh_fp = sh_res.get("fork_path")
+                sh_saved = int(sh_res.get("est_tokens_saved") or 0)
+                if sh_res.get("ok") and sh_sid and sh_saved >= max(30_000, int(cur_tok * 0.15)):
+                    sh_summary = (
+                        f"Sunbeam Auto-Shake: {sh_res.get('folded_blocks')} tool outputs folded "
+                        f"(-~{sh_saved / 1000.0:.1f}k tok · 0 turns dropped)"
+                    )
+                    rel = schedule_reload(
+                        sh_sid,
+                        old_session_id=session_id,
+                        summary=sh_summary,
+                        allow_shell_wrapper=False,
+                        copy_fallback=False,
+                    )
+                    if rel.get("scheduled"):
+                        _write_secure(
+                            STATE_DIR / f"autocompact_cd_{session_hash(sh_sid)}.json",
+                            json.dumps({"ts": time.time(), "cur_tok": max(0, cur_tok - sh_saved), "trigger_tok": trigger_tok}),
+                        )
+                        return {"systemMessage": f"☀ {sh_summary} · switching via {rel['label']} (/resume {sh_sid})..."}
+                if isinstance(sh_fp, str) and sh_fp:
+                    try:
+                        Path(sh_fp).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        except Exception as exc:
+            _debug(cfg, f"proactive stop tier-1 shake skipped: {request_error(exc)}")
+
+        # Tier 2: OMP-parity Rich Sunbeam Compact (~64k tok / 256k chars on 1M, ~32k tok on 200k + last 3 turns)
+        t2_rem = stop_deadline - time.monotonic()
+        if t2_rem < 15.0:
+            return None
+        res = compact_session(tp_path, timeout_total_s=min(55.0, t2_rem))
         pre_t = int(res.get("pre_tokens") or 0)
         chain_t = int(res.get("chain_msg_tokens") or 0)
         post_t = int(res.get("post_tokens") or 0)

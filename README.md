@@ -1,4 +1,4 @@
-# Sunbeam Claude Code Plugin (`v0.5.0`)
+# Sunbeam Claude Code Plugin (`v0.5.1`)
 
 Full-stack, zero-dependency, attention-trained context folding and native Claude Code UI via a live `sunbeam-server` (`/v1/fold` & `/v1/spotlight`).
 
@@ -14,8 +14,8 @@ Works **hands-free out of the box** with recall-first flagship defaults (**`bala
 4. **Adaptive `PostToolUse` Folding (`Read`, `Bash`, `Grep`, `WebFetch`, external `mcp__*`):** Shrinks verbose outputs by **75–85%** using live-turn assistant intent, preserves enclosing AST signatures and **100% upstream Anthropic prompt-cache hits**, bypasses explicit narrow `Read(offset, limit)` zoom-ins, and strictly excludes Sunbeam's own MCP tools.
 5. **Zero-Wrapper Instant Reload + Proactive Auto-Compact (`/sunbeam:compact`, `/sunbeam:shake`, `/sunbeam:restore`, `/compact`):**
    - **Zero-wrapper, zero-restart in-place switching (~0.5–0.8s, same Claude PID):** Auto-detects Herdr (`hc`), `tmux`, Kitty, or WezTerm and switches immediately into compacted/shaken/restored forks via `/resume <new-uuid>` without killing Claude or editing `~/.zshrc`. Outside those terminals, auto-copies `/resume <new-uuid>` to your clipboard (plus optional 1-line `/sunbeam:reload install` shell wrapper).
-   - **Manual `/compact` replacement (`replace_manual_compact`, default ON):** Intercepts manual `/compact <focus>` via `PreCompact` (`exit 2`), runs Sunbeam Instant Compact, and switches in-place (fails open to native `/compact` + Compaction Anchor if offline).
-   - **Proactive Auto-Compact at 20% below autocompact window (`auto_compact_proactive`, default ON):** At clean `Stop` turn boundaries on zero-restart terminals, automatically compacts when context reaches `20%` below Claude Code's autocompact window (adjustable anytime via `/sunbeam:config set auto_compact_below_pct <0..60>` or `auto_compact_tokens <N>`).
+   - **Manual `/compact` replacement (`replace_manual_compact`, default ON):** Intercepts manual `/compact <focus>` via `PreCompact` (`exit 2`), runs OMP-parity Rich Sunbeam Compact (`≤256k` chars / `~64k` tokens on `1M` windows, `≤128k` chars / `~32k` tokens on `200k` windows, last 3 turns verbatim), and switches in-place. Pass `/compact --native` anytime for a 1-shot escape hatch to Claude's original LLM `/compact` (also fails open automatically if savings `<12%` or server is offline).
+   - **3-Tier Proactive Auto-Compact at 20% below autocompact window (`auto_compact_proactive`, default ON):** At clean `Stop` turn boundaries on zero-restart terminals, tries **Tier 1 lossless-conversation Shake** first (0 turns dropped if `≥20%` & `≥40k` tool tokens are reclaimable), escalates to **Tier 2 OMP-parity Rich Sunbeam Compact** (`~64k` tok budget on `1M`), and leaves Claude's native `auto-compact` intact as Tier 3. Adjustable anytime via `/sunbeam:config set auto_compact_below_pct <0..60>` or `auto_compact_tokens <N>`.
    - **15-minute chunk-fold cache:** Re-running compact with tweaked `--keep-turns` reuses unchanged folded chunks in `0 ms`.
 6. **Automatic Pre-Resume Transcript Shaking (`SessionEnd` + `/sunbeam:shake` + `/sunbeam:restore`):** When a large session (`≥80k` tokens) exits, a detached background worker safely folds bulky historical `tool_result` outputs (keeping recent turns, human prompts, assistant messages, cryptographic `thinking` signatures, and `Edit`/`Write` diffs 100% verbatim) with an automatic SHA-256-verified `.jsonl.gz` undo backup so your next `claude --resume` starts lean automatically.
 
@@ -28,7 +28,7 @@ Works **hands-free out of the box** with recall-first flagship defaults (**`bala
 claude plugin marketplace add alexandernicholson/sunbeam-claude-plugin
 claude plugin install sunbeam@sunbeam-marketplace
 ```
-For an existing installation, refresh the marketplace and update to **0.5.0**:
+For an existing installation, refresh the marketplace and update to **0.5.1**:
 ```bash
 claude plugin marketplace update sunbeam-marketplace
 claude plugin update sunbeam@sunbeam-marketplace
@@ -120,10 +120,10 @@ python3 scripts/sunbeam_cli.py resume --compact <session-uuid>
 
 | Preset | Live Folding (`PostToolUse`) | Adaptive Pressure | Compaction Anchor & Fork | Auto Exit-Shake |
 |---|---|---|---|---|
-| **`balanced`** *(default)* | `25%` budget · `≥100` lines · `high` · `Read, Bash, Grep, WebFetch, MCP` | `≥160k` tok → `16%` (`≥60` ln) | **On** (`18%`, `≤18k` chars, keep 2 turns) | **On** (`≥80k` tok → `22%`, keep 3 turns) |
-| **`aggressive`** | `15%` budget · `≥60` lines · `high` · all 5 tools | `≥64k` tok → `10%` (`≥40` ln) | **On** (`12%`, `≤12k` chars, keep 1 turn) | **On** (`≥48k` tok → `14%`, keep 2 turns) |
-| **`light`** | `30%` budget · `≥140` lines · `high` · waits until `64k` tok | `≥160k` tok → `18%` (`≥80` ln) | **On** (`18%`, `≤18k` chars, keep 3 turns) | Off |
-| **`compaction-only`** | Off (leaves tool outputs raw) | — | **On** (`18%`, `≤18k` chars, keep 2 turns) | Off |
+| **`balanced`** *(default)* | `25%` budget · `≥100` lines · `high` · `Read, Bash, Grep, WebFetch, MCP` | `≥160k` tok → `16%` (`≥60` ln) | **On** (`18%`, `≤256k` chars / `~64k` tok on 1M, keep 3 turns) | **On** (`≥80k` tok → `22%`, keep 3 turns) |
+| **`aggressive`** | `15%` budget · `≥60` lines · `high` · all 5 tools | `≥64k` tok → `10%` (`≥40` ln) | **On** (`12%`, `≤128k` chars / `~32k` tok, keep 2 turns) | **On** (`≥48k` tok → `14%`, keep 2 turns) |
+| **`light`** | `30%` budget · `≥140` lines · `high` · waits until `64k` tok | `≥160k` tok → `18%` (`≥80` ln) | **On** (`18%`, `≤256k` chars, keep 4 turns) | Off |
+| **`compaction-only`** | Off (leaves tool outputs raw) | — | **On** (`18%`, `≤256k` chars, keep 3 turns) | Off |
 
 ### Quick Config Examples
 ```text
