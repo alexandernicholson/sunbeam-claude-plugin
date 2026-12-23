@@ -12,7 +12,7 @@
       "name": "sunbeam",
       "source": "./",
       "description": "Full-stack attention-trained context folding for Claude Code: adaptive PostToolUse hooks, 5 Sunbeam MCP spotlight tools, sunbeam-scout subagent, instant Sunbeam compaction, and automatic exit-shake.",
-      "version": "0.3.0",
+      "version": "0.3.1",
       "license": "Apache-2.0",
       "keywords": [
         "sunbeam",

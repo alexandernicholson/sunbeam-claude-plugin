@@ -110,11 +110,19 @@ def request_error(exc: Exception) -> str:
             403: "HTTP 403: Ask your administrator to grant Sunbeam access.",
             404: "HTTP 404: Check SUNBEAM_URL and its endpoint prefix.",
             405: "HTTP 405: Check SUNBEAM_URL points to the Sunbeam endpoint.",
+            413: "HTTP 413: Payload too large for the Sunbeam proxy.",
             429: "HTTP 429: Rate limit reached. Wait before trying again.",
+            502: "HTTP 502: Sunbeam upstream gateway error. Retry shortly.",
+            503: "HTTP 503: Sunbeam server temporarily unavailable. Retry shortly.",
+            504: "HTTP 504: Sunbeam gateway timed out. Retry or lower effort.",
         }
         if 300 <= code < 400:
             return "Redirect blocked. Set SUNBEAM_URL to the final endpoint directly."
         return errors.get(code, "Sunbeam request failed. Check the endpoint and server availability.")
+    if isinstance(exc, TimeoutError) or (
+        isinstance(exc, urllib.error.URLError) and isinstance(getattr(exc, "reason", None), TimeoutError)
+    ):
+        return "Sunbeam request timed out. Retry or increase timeout_ms."
     if isinstance(exc, ValueError):
         msg = str(exc)
         if any(

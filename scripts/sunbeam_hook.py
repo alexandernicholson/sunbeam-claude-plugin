@@ -721,7 +721,8 @@ def handle_pre_compact(event: dict[str, Any]) -> None:
     tp = event.get("transcript_path")
     if not isinstance(tp, str) or not tp.strip():
         return
-    doc, latest_user = extract_transcript_lines(tp)
+    # Cap PreCompact anchor input to 24k chars (~6k tok) so it always finishes well inside the 25s hook timeout
+    doc, latest_user = extract_transcript_lines(tp, max_chars=24_000)
     if not doc or (len(doc.splitlines()) < 20 and len(doc) < 3000):
         return
 
@@ -733,7 +734,7 @@ def handle_pre_compact(event: dict[str, Any]) -> None:
     )
     query = redact_secret_text("\n".join(q_parts))
 
-    timeout_s = max(5.0, min(20.0, float(cfg.get("timeout_ms", 12000)) / 1000.0))
+    timeout_s = max(12.0, min(22.0, float(cfg.get("timeout_ms", 12000)) / 1000.0))
     try:
         res = call_sunbeam_fold(
             base_url=str(cfg["url"]),

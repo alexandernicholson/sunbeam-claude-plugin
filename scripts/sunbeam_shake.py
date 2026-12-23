@@ -736,7 +736,7 @@ def shake_session(
     keep_recent_turns: int | None = None,
     budget: float | None = None,
     query: str = "",
-    timeout_total_s: float = 30.0,
+    timeout_total_s: float = 60.0,
 ) -> dict[str, Any]:
     """
     Mode A Tool-Result Shake:
@@ -807,8 +807,8 @@ def shake_session(
             }
 
         t_start = time.monotonic()
-        deadline = t_start + max(5.0, float(timeout_total_s))
-        req_timeout = min(max(2.0, float(cfg["timeout_ms"]) / 1000.0), 15.0)
+        deadline = t_start + max(10.0, float(timeout_total_s))
+        req_timeout = max(20.0, min(30.0, float(cfg["timeout_ms"]) / 1000.0))
         fold_sid = f"shake-{orig_sid}"
 
         def _fold_one(c: dict[str, Any]) -> tuple[dict[str, Any], str | None, int, float, str]:
@@ -826,6 +826,7 @@ def shake_session(
                     session_id=fold_sid,
                     timeout_s=min(req_timeout, rem),
                     api_key=str(cfg.get("api_key") or ""),
+                    prompt_cache=False,
                 )
             except Exception as exc:
                 return c, None, 0, 0.0, request_error(exc)
@@ -1128,14 +1129,15 @@ def compact_session(
     budget: float | None = None,
     query: str = "",
     drop_history: bool = True,
-    timeout_total_s: float = 45.0,
+    timeout_total_s: float = 90.0,
 ) -> dict[str, Any]:
     """
-    Mode B Instant Sunbeam Compact (~1–3s vs 2–7 min LLM `/compact`):
+    Mode B Instant Sunbeam Compact (~3–15s vs 2–7 min LLM `/compact`):
       - Always creates a brand-new forked session `<new_uuid>.jsonl` (original untouched!).
-      - Runs Sunbeam `/v1/fold` across the pre-tail transcript (line-boundary chunked if >100k chars
-        so early decisions are never dropped), writes a native `system:compact_boundary` +
-        `user:isCompactSummary` anchor, and chains clean fresh-UUID copies of the preserved recent turns!
+      - Runs Sunbeam `/v1/fold` across the pre-tail transcript (20k-char line-boundary chunks so
+        attention stays fast and never triggers proxy timeouts), writes a native
+        `system:compact_boundary` + `user:isCompactSummary` anchor, and chains clean fresh-UUID
+        copies of the preserved recent turns!
     """
     path = _validate_transcript_path(transcript_path)
     orig_sid = path.stem
@@ -1144,10 +1146,10 @@ def compact_session(
     eff_budget = float(cfg["compact_budget"] if budget is None else budget)
     max_chars = int(cfg["compact_max_chars"])
     effort = str(cfg["effort"])
-    req_timeout = max(5.0, min(20.0, float(cfg["timeout_ms"]) / 1000.0))
+    req_timeout = max(30.0, min(45.0, float(cfg["timeout_ms"]) / 1000.0))
 
     t_start = time.monotonic()
-    deadline = t_start + max(10.0, float(timeout_total_s))
+    deadline = t_start + max(15.0, float(timeout_total_s))
     _, rows = _parse_jsonl_strict(path)
     active_chain, _ = _extract_active_chain(rows)
     if not active_chain:
@@ -1164,14 +1166,14 @@ def compact_session(
 
     folded_chunks: list[str] = []
     if doc_text.strip():
-        chunks = _split_lines_into_chunks(doc_text, max_chunk_chars=100_000)
-        # Prioritize most recent chunks if a giant transcript has >6 chunks so newest context is never chopped
-        if len(chunks) > 6:
-            chunks = [chunks[0], *chunks[-5:]]
+        # 20k-char chunks (~5-6k tok) avoid O(N^2) prefill slowdowns and proxy gateway timeouts
+        chunks = _split_lines_into_chunks(doc_text, max_chunk_chars=20_000)
+        if len(chunks) > 8:
+            chunks = [chunks[0], *chunks[-7:]]
         per_chunk_cap = max(1200, (max_chars - 200 * len(chunks)) // max(1, len(chunks)))
-        # Fold newest chunks first so recent context always gets full priority; fail cleanly on timeout
         folded_by_idx: list[str | None] = [None] * len(chunks)
-        for idx in range(len(chunks) - 1, -1, -1):
+
+        def _fold_compact_chunk(idx: int) -> tuple[int, str]:
             ch = chunks[idx]
             rem = deadline - time.monotonic()
             if rem <= 2.0:
@@ -1186,6 +1188,7 @@ def compact_session(
                     session_id=f"compact-{orig_sid}-{idx}",
                     timeout_s=min(req_timeout, rem),
                     api_key=str(cfg.get("api_key") or ""),
+                    prompt_cache=False,
                 )
             except Exception as exc:
                 raise RuntimeError(request_error(exc)) from exc
@@ -1193,10 +1196,18 @@ def compact_session(
                 raise RuntimeError("Sunbeam returned an invalid response during compact.")
             fd = str(res.get("folded_document") or "").strip()
             if fd and res.get("abstention_tier") != "no_hits":
-                folded_by_idx[idx] = fd[:per_chunk_cap]
-            else:
-                prev_txt, _ = render_low_conf_preview(ch.splitlines(), res, eff_budget)
-                folded_by_idx[idx] = prev_txt[:per_chunk_cap]
+                return idx, fd[:per_chunk_cap]
+            prev_txt, _ = render_low_conf_preview(ch.splitlines(), res, eff_budget)
+            return idx, prev_txt[:per_chunk_cap]
+
+        # Fold newest chunks first with bounded concurrency=2 (overlaps RTT without queue blowup)
+        workers = min(2, len(chunks))
+        order = list(range(len(chunks) - 1, -1, -1))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(_fold_compact_chunk, idx) for idx in order]
+            for fut in concurrent.futures.as_completed(futs):
+                idx, snippet = fut.result()
+                folded_by_idx[idx] = snippet
         folded_chunks = [c for c in folded_by_idx if c]
 
     summary_parts = [

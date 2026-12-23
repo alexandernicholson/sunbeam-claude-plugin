@@ -1,4 +1,4 @@
-# Sunbeam Claude Code Plugin (`v0.3.0`)
+# Sunbeam Claude Code Plugin (`v0.3.1`)
 
 Full-stack, zero-dependency, attention-trained context folding for **Claude Code** via a live `sunbeam-server` (`/v1/fold` & `/v1/spotlight`).
 
@@ -18,7 +18,7 @@ Works **hands-free out of the box** with recall-first flagship defaults (**`bala
 claude plugin marketplace add alexandernicholson/sunbeam-claude-plugin
 claude plugin install sunbeam@sunbeam-marketplace
 ```
-For an existing installation, refresh the marketplace and update to **0.3.0**:
+For an existing installation, refresh the marketplace and update to **0.3.1**:
 ```bash
 claude plugin marketplace update sunbeam-marketplace
 claude plugin update sunbeam@sunbeam-marketplace
