@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
-VERSION = "0.9.0"
+VERSION = "1.0.0"
 USER_AGENT = f"sunbeam-claude-plugin/{VERSION}"
 
 CONFIG_DIR = Path.home() / ".config" / "sunbeam-claude-plugin"
@@ -37,6 +37,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "high_context_budget": 0.16,
         "high_context_min_lines": 60,
         "compact_anchor": True,
+        "subagent_spotlight": True,
         "compact_budget": 0.18,
         "compact_max_chars": 256000,
         "compact_keep_recent_turns": 3,
@@ -61,6 +62,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "high_context_budget": 0.10,
         "high_context_min_lines": 40,
         "compact_anchor": True,
+        "subagent_spotlight": True,
         "compact_budget": 0.12,
         "compact_max_chars": 128000,
         "compact_keep_recent_turns": 2,
@@ -85,6 +87,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "high_context_budget": 0.18,
         "high_context_min_lines": 80,
         "compact_anchor": True,
+        "subagent_spotlight": True,
         "compact_budget": 0.18,
         "compact_max_chars": 256000,
         "compact_keep_recent_turns": 4,
@@ -109,6 +112,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "high_context_budget": 0.16,
         "high_context_min_lines": 60,
         "compact_anchor": True,
+        "subagent_spotlight": False,
         "compact_budget": 0.18,
         "compact_max_chars": 256000,
         "compact_keep_recent_turns": 3,
@@ -134,6 +138,7 @@ DEFAULTS: dict[str, Any] = {
     "auto_reload": True,
     "replace_manual_compact": True,
     "stateful_shaping": True,
+    "subagent_spotlight": True,
     "auto_shake_proactive": True,
     "auto_shake_tokens": 0,
     "auto_compact_proactive": True,
@@ -205,6 +210,9 @@ KEY_ALIASES: dict[str, str] = {
     "stateful-shaping": "stateful_shaping",
     "stateful_shaping": "stateful_shaping",
     "shaping": "stateful_shaping",
+    "subagent-spotlight": "subagent_spotlight",
+    "subagent_spotlight": "subagent_spotlight",
+    "subagent": "subagent_spotlight",
     "auto-shake-proactive": "auto_shake_proactive",
     "auto_shake_proactive": "auto_shake_proactive",
     "early-shake": "auto_shake_proactive",
@@ -261,6 +269,7 @@ ENV_MAP: list[tuple[str, str]] = [
     ("SUNBEAM_AUTO_RELOAD", "auto_reload"),
     ("SUNBEAM_REPLACE_MANUAL_COMPACT", "replace_manual_compact"),
     ("SUNBEAM_STATEFUL_SHAPING", "stateful_shaping"),
+    ("SUNBEAM_SUBAGENT_SPOTLIGHT", "subagent_spotlight"),
     ("SUNBEAM_AUTO_SHAKE_PROACTIVE", "auto_shake_proactive"),
     ("SUNBEAM_AUTO_SHAKE_TOKENS", "auto_shake_tokens"),
     ("SUNBEAM_AUTO_COMPACT_PROACTIVE", "auto_compact_proactive"),
@@ -428,6 +437,7 @@ def coerce_value(key: str, raw: Any) -> Any:
         "auto_reload",
         "replace_manual_compact",
         "stateful_shaping",
+        "subagent_spotlight",
         "auto_shake_proactive",
         "auto_compact_proactive",
         "copy_resume_cmd",

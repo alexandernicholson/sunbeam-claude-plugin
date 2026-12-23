@@ -696,6 +696,7 @@ def keep_mask_from_fold_response(
     dep_threshold: float = 0.20,
     strong_ev_threshold: float = 0.25,
     hunk_radius: int = 2,
+    preserve_json_envelope: bool = True,
 ) -> list[bool] | None:
     """
     Builds a boolean `keep_mask` aligned 1:1 with `lines` from `/v1/fold` `scores`/`kept_indices`.
@@ -772,12 +773,13 @@ def keep_mask_from_fold_response(
                             if 0 <= nb < n:
                                 selected.add(nb)
                 # Preserve opening structural envelope (e.g. JSON `{` / `"key": [` or top header)
-                for head_i in range(min(3, n)):
-                    h_ln = lines[head_i].strip()
-                    if h_ln in ("{", "[") or h_ln.endswith(("{", "[")) or dep_map.get(head_i, 0.0) >= 0.05:
-                        selected.add(head_i)
-                if n > 1 and lines[-1].strip() in ("}", "]", "},", "],"):
-                    selected.add(n - 1)
+                if preserve_json_envelope:
+                    for head_i in range(min(3, n)):
+                        h_ln = lines[head_i].strip()
+                        if h_ln in ("{", "[") or h_ln.endswith(("{", "[")) or dep_map.get(head_i, 0.0) >= 0.05:
+                            selected.add(head_i)
+                    if n > 1 and lines[-1].strip() in ("}", "]", "},", "],"):
+                        selected.add(n - 1)
 
                 ceil_k = max(8, min(n, int(round(n * max(0.05, min(0.95, float(budget)))))))
                 if len(selected) > ceil_k:

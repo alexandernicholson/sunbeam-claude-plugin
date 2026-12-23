@@ -218,6 +218,8 @@ class TestSunbeamMcpServer(unittest.TestCase):
             names,
             [
                 "sunbeam_find",
+                "sunbeam_diff",
+                "sunbeam_recall",
                 "sunbeam_focus_file",
                 "sunbeam_ask_many",
                 "sunbeam_search_repo",

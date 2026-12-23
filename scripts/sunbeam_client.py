@@ -50,6 +50,8 @@ ALREADY_FOLDED_PREFIXES = (
     "[Sunbeam · ",
     "[Sunbeam Spotlight · ",
     "[Sunbeam Find · ",
+    "[Sunbeam Diff · ",
+    "[Sunbeam Recall · ",
     "[Sunbeam Repo Search · ",
     "[Sunbeam Log · ",
     "[Sunbeam Compaction Anchor",
@@ -610,6 +612,7 @@ def call_sunbeam_fold(
     *,
     include_dependencies: bool = True,
     prompt_cache: bool = True,
+    fallback_to_fold: bool = True,
 ) -> dict[str, Any]:
     root = normalize_base_url(base_url)
     headers = request_headers(root, api_key)
@@ -652,6 +655,7 @@ def call_sunbeam_spotlight(
     *,
     include_dependencies: bool = True,
     prompt_cache: bool = True,
+    fallback_to_fold: bool = True,
 ) -> dict[str, Any]:
     """
     Multi-question `/v1/spotlight` call — prefills document ONCE into Prefix-KV cache!
@@ -673,7 +677,8 @@ def call_sunbeam_spotlight(
         headers["x-session-id"] = session_id
     body_bytes = json.dumps(payload).encode("utf-8")
 
-    for suffix in ("/v1/spotlight", "/v1/fold"):
+    suffixes = ("/v1/spotlight", "/v1/fold") if fallback_to_fold else ("/v1/spotlight",)
+    for suffix in suffixes:
         req = urllib.request.Request(
             f"{root}{suffix}",
             data=body_bytes,
@@ -687,7 +692,7 @@ def call_sunbeam_spotlight(
                     raise ValueError("Sunbeam response exceeded 4 MiB safety cap")
                 return json.loads(raw.decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            if suffix == "/v1/spotlight" and exc.code in (404, 405):
+            if fallback_to_fold and suffix == "/v1/spotlight" and exc.code in (404, 405):
                 if exc.fp is not None:
                     exc.close()
                 continue

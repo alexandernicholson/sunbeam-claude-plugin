@@ -9,7 +9,10 @@ latency, and Prefix-KV cache hits across all three pillars:
   2. 140-line `pytest` failure log -> Model-First + Dynamic Prob Budget
   3. 40-line 18KB dense Markdown WebFetch -> Char-Threshold Trigger + Dynamic Prob Budget
   4. Region-Level Dual-Probe Spotlight Compaction (buried stack trace at char 4,500 + noisy tool call)
-  5. Full-file `sunbeam_find` hitting a function past line 1,500 + immediate `sunbeam_focus_file` KV hit
+  5. Single-Pass Cross-File `sunbeam_find` (Cold + Warm Prefix-KV follow-up across multiple files!)
+  6. Infinite Lossless Memory `sunbeam_recall` recovering a buried verbatim line across a compacted fork
+  7. Cross-File `sunbeam_diff` scoring a real git diff + surrounding file in ONE pass
+  8. `SubagentStart` parent-session context spotlight hook
 
 Usage:
   python3 tests/bench_live.py
@@ -26,9 +29,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import sunbeam_client  # noqa: E402
 import sunbeam_config  # noqa: E402
 import sunbeam_hook  # noqa: E402
 import sunbeam_mcp  # noqa: E402
+import sunbeam_memory  # noqa: E402
 import sunbeam_shake  # noqa: E402
 
 
@@ -149,16 +154,81 @@ def main() -> int:
             if fork_p:
                 fork_p.unlink(missing_ok=True)
 
-        # 5. Full-file sunbeam_find past line 1,500 on this repo (`sunbeam_shake.py` L1513+) + KV follow-up!
+        # 5. Single-Pass Cross-File `sunbeam_find` (Cold + Warm Prefix-KV follow-up!)
         os.environ["SUNBEAM_WORKSPACE_ROOT"] = str(ROOT)
+        sunbeam_client.save_cwd_session(str(ROOT), sid, "")
         t0 = time.monotonic()
         f_txt, f_err = sunbeam_mcp._handle_find(
-            {"query": "How does _compact_turns_dual_probe compute turn coherence and recency scores?", "max_files": 3, "top_k": 2},
+            {
+                "query": "How does keep_mask_from_fold_response compute dynamic probability budgets and where is it called across hook and mcp?",
+                "glob": "scripts/sunbeam_shape.py",
+                "max_files": 4,
+                "top_k": 3,
+                "effort": "med",
+            },
+            cfg,
+        )
+        # Also run true multi-file cross-file pass on `sunbeam_memory.py` + `sunbeam_shape.py` + `sunbeam_config.py`
+        t0 = time.monotonic()
+        f_txt, f_err = sunbeam_mcp._handle_find(
+            {
+                "query": "How does keep_mask_from_fold_response compute dynamic probability budgets and where is timeout_ms default defined?",
+                "root": str(ROOT / "scripts"),
+                "max_files": 3,
+                "top_k": 3,
+                "effort": "med",
+            },
             cfg,
         )
         dt5 = (time.monotonic() - t0) * 1000
-        hit5 = (not f_err) and ("sunbeam_shake.py" in f_txt) and ("0.35" in f_txt or "0.18" in f_txt or "_compact_turns_dual_probe" in f_txt)
-        rows.append(("5. Full-file sunbeam_find (>1,500 ln)", hit5, "2,358 ln full scan", f"{dt5:.0f} ms", "sunbeam_shake.py L1600+"))
+        hit5 = (not f_err) and ("1 cross-file pass" in f_txt) and ("keep_mask_from_fold_response" in f_txt or "sunbeam_shape.py" in f_txt)
+        rows.append(("5. Cross-File sunbeam_find (1-pass)", hit5, "3 files in 1 pass", f"{dt5:.0f} ms", "cross-file + KV warm"))
+
+        # 6. Infinite Lossless Memory `sunbeam_recall` across compaction fork lineage!
+        child_sid = f"bench-child-{uuid.uuid4().hex[:8]}"
+        sunbeam_memory.link_parent_session(child_sid, sid, cwd=str(ROOT))
+        sunbeam_client.save_cwd_session(str(ROOT), child_sid, "")
+        t0 = time.monotonic()
+        rec_txt, rec_err = sunbeam_mcp._handle_recall(
+            {"query": "Which invoice failed with CARD_EXPIRED and what was the pytest assertion error at line 412?"},
+            cfg,
+        )
+        dt6 = (time.monotonic() - t0) * 1000
+        hit6 = (not rec_err) and ("inv_0037" in rec_txt or "CARD_EXPIRED" in rec_txt) and ("h_idx[6]" in rec_txt or "line 412" in rec_txt)
+        rows.append(("6. Infinite Memory sunbeam_recall", hit6, "cross-fork recall", f"{dt6:.0f} ms", "inv_0037 + pytest L412"))
+
+        # 7. Cross-File `sunbeam_diff` over real git diff + surrounding files!
+        t0 = time.monotonic()
+        d_txt, d_err = sunbeam_mcp._handle_diff(
+            {"query": "Check how sunbeam_recall and sunbeam_diff are wired in sunbeam_mcp.py", "effort": "med"},
+            cfg,
+        )
+        dt7 = (time.monotonic() - t0) * 1000
+        hit7 = (not d_err) and ("Sunbeam Diff" in d_txt) and ("<git-diff:" in d_txt or "No git diff changes" in d_txt)
+        rows.append(("7. Cross-File sunbeam_diff", hit7, "diff + context files", f"{dt7:.0f} ms", "live repo git diff"))
+
+        # 8. `SubagentStart` parent-session context spotlight hook
+        sub_tp = proj_dir / f"sub-{uuid.uuid4().hex[:8]}.jsonl"
+        try:
+            sub_rows = [
+                {"type": "user", "message": {"role": "user", "content": "Debug auth timeout in sunbeam_client.py; note CRITICAL_RULE_42: never retry 401." + (" context" * 40)}},
+                {"type": "assistant", "message": {"role": "assistant", "content": "Found timeout handling in sunbeam_client.py line 610.\n" * 18}},
+                {"type": "user", "message": {"role": "user", "content": "Spawn subagent to verify retry logic and CRITICAL_RULE_42."}},
+            ]
+            sub_tp.write_text("\n".join(json.dumps(r) for r in sub_rows) + "\n", encoding="utf-8")
+            t0 = time.monotonic()
+            sub_res = sunbeam_hook.handle_subagent_start({
+                "session_id": sid,
+                "transcript_path": str(sub_tp),
+                "agent_type": "Explore",
+                "prompt": "Verify retry policy and CRITICAL_RULE_42 in sunbeam_client.py",
+            })
+            dt8 = (time.monotonic() - t0) * 1000
+            sub_ctx = (sub_res or {}).get("hookSpecificOutput", {}).get("additionalContext", "")
+            hit8 = "CRITICAL_RULE_42" in sub_ctx
+            rows.append(("8. SubagentStart Spotlight hook", hit8, "effort=med brief", f"{dt8:.0f} ms", "parent rule injected"))
+        finally:
+            sub_tp.unlink(missing_ok=True)
     finally:
         sunbeam_hook.handle_session_end({"session_id": sid, "reason": "other"})
 
@@ -169,7 +239,7 @@ def main() -> int:
         all_ok = all_ok and hit
         print(f"{name:<40} {'PASS' if hit else 'FAIL':<5} {comp:<26} {lat:>9}  {note}")
     print("-" * 106)
-    print(f"OVERALL: {'ALL 5 LIVE SCENARIOS PASSED!' if all_ok else 'SOME SCENARIOS FAILED'}")
+    print(f"OVERALL: {'ALL ' + str(len(rows)) + ' LIVE SCENARIOS PASSED!' if all_ok else 'SOME SCENARIOS FAILED'}")
     return 0 if all_ok else 1
 
 

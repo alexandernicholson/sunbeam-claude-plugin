@@ -26,6 +26,7 @@ Lifecycle hooks (all configurable via `/sunbeam:config` or `SUNBEAM_*` env vars)
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -65,10 +66,12 @@ from sunbeam_client import (  # noqa: E402
     save_cwd_session,
     session_hash,
     split_lines_lf,
+    strip_control,
     tail_lines,
     write_secure,
 )
 from sunbeam_config import load_effective_config  # noqa: E402
+from sunbeam_memory import prune_expired_memory, record_memory_artifact, unlink_session_memory  # noqa: E402
 from sunbeam_shape import (  # noqa: E402
     PATHOLOGICAL_LINE_CAP,
     cap_long_lines,
@@ -364,8 +367,10 @@ def extract_transcript_lines(transcript_path: str, max_chars: int = 120_000) -> 
             obj = json.loads(ln)
         except Exception:
             continue
-        if not isinstance(obj, dict) or obj.get("isMeta"):
+        if not isinstance(obj, dict) or obj.get("isMeta") or obj.get("isSidechain"):
             continue
+        if obj.get("type") == "system" and obj.get("subtype") == "compact_boundary":
+            break
         msg = obj.get("message") if isinstance(obj.get("message"), dict) else obj
         role = str(msg.get("role") or obj.get("type") or "").lower()
         if role not in ("user", "assistant", "tool_result"):
@@ -517,6 +522,16 @@ def _fold_single_stream(
                             folded_range=f_range,
                             cwd=cwd,
                         )
+                        cap_label = file_path or redact_secret_text(command)[:120] or tool_name
+                        record_memory_artifact(
+                            session_id,
+                            kind="tool_spill",
+                            label=cap_label,
+                            text=raw_text,
+                            cwd=cwd,
+                            tool_name=tool_name,
+                            spill_path=spill_p,
+                        )
                         _record_stat({
                             "ts": round(time.time(), 1),
                             "event": "post_tool",
@@ -638,6 +653,17 @@ def _fold_single_stream(
             folded_range=f_range,
             cwd=cwd,
         )
+        # Persist verbatim pre-fold artifact into the session's lossless memory bank for `sunbeam_recall`
+        mem_label = file_path or redact_secret_text(command)[:120] or tool_name
+        record_memory_artifact(
+            session_id,
+            kind="tool_spill",
+            label=mem_label,
+            text=work_text,
+            cwd=cwd,
+            tool_name=tool_name,
+            spill_path=spill_path,
+        )
 
     est_tokens_saved = max(0, int((len(raw_text) - len(folded_text)) / 4))
     _record_stat({
@@ -677,6 +703,9 @@ def _fold_mcp_content_list(
     min_lines: int,
     pressure_mode: bool,
     session_id: str,
+    *,
+    command: str = "",
+    cwd: str = "",
 ) -> tuple[list[Any], bool]:
     """Folds only `type=='text'` items in an MCP content list, leaving binary/image/resource items untouched."""
     out_blocks: list[Any] = []
@@ -686,6 +715,8 @@ def _fold_mcp_content_list(
             r = _fold_single_stream(
                 cfg, tool_name, blk["text"], query, budget, min_lines, pressure_mode, session_id,
                 allow_empty_abstention=False,
+                command=command,
+                cwd=cwd,
             )
             if r is not None:
                 bcopy = dict(blk)
@@ -905,8 +936,11 @@ def handle_post_tool(event: dict[str, Any]) -> dict[str, Any] | None:
         return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "updatedToolOutput": r[0]}}
 
     if isinstance(tool_response, list) and tool_name.startswith("mcp__"):
+        mcp_list_lbl = safe_input_summary(tool_input)[:120] or tool_name
         out_blocks, changed = _fold_mcp_content_list(
-            tool_response, cfg, tool_name, query, budget, min_lines, pressure_mode, session_id
+            tool_response, cfg, tool_name, query, budget, min_lines, pressure_mode, session_id,
+            command=mcp_list_lbl,
+            cwd=ev_cwd,
         )
         if not changed:
             return None
@@ -979,7 +1013,12 @@ def handle_post_tool(event: dict[str, Any]) -> dict[str, Any] | None:
         if mode not in (None, "content"):
             return None
         if isinstance(updated.get("content"), str):
-            r = _fold_single_stream(cfg, tool_name, updated["content"], query, budget, min_lines, pressure_mode, session_id)
+            grep_lbl = redact_secret_text(f"grep {tool_input.get('pattern') or ''} {tool_input.get('path') or ''}".strip())[:120]
+            r = _fold_single_stream(
+                cfg, tool_name, updated["content"], query, budget, min_lines, pressure_mode, session_id,
+                command=grep_lbl,
+                cwd=ev_cwd,
+            )
             if r is not None:
                 updated["content"] = r[0]
                 if isinstance(updated.get("numLines"), int):
@@ -987,12 +1026,15 @@ def handle_post_tool(event: dict[str, Any]) -> dict[str, Any] | None:
                 changed = True
 
     elif tool_name == "WebFetch":
+        wf_lbl = sanitize_url_for_query(str(tool_input.get("url") or ""))[:120] or "WebFetch"
         for field in ("result", "content", "text"):
             val = updated.get(field)
             if isinstance(val, str) and val.strip():
                 r = _fold_single_stream(
                     cfg, tool_name, val, query, budget, min_lines, pressure_mode, session_id,
                     allow_empty_abstention=False,
+                    command=wf_lbl,
+                    cwd=ev_cwd,
                 )
                 if r is not None:
                     updated[field] = r[0]
@@ -1002,9 +1044,12 @@ def handle_post_tool(event: dict[str, Any]) -> dict[str, Any] | None:
                     break
 
     elif tool_name.startswith("mcp__"):
+        mcp_lbl = safe_input_summary(tool_input)[:120] or tool_name
         if isinstance(updated.get("content"), list):
             out_blocks, changed = _fold_mcp_content_list(
-                updated["content"], cfg, tool_name, query, budget, min_lines, pressure_mode, session_id
+                updated["content"], cfg, tool_name, query, budget, min_lines, pressure_mode, session_id,
+                command=mcp_lbl,
+                cwd=ev_cwd,
             )
             if changed:
                 updated["content"] = out_blocks
@@ -1015,6 +1060,8 @@ def handle_post_tool(event: dict[str, Any]) -> dict[str, Any] | None:
                     r = _fold_single_stream(
                         cfg, tool_name, val, query, budget, min_lines, pressure_mode, session_id,
                         allow_empty_abstention=False,
+                        command=mcp_lbl,
+                        cwd=ev_cwd,
                     )
                     if r is not None:
                         updated[field] = r[0]
@@ -1097,13 +1144,15 @@ def handle_pre_compact(event: dict[str, Any]) -> int:
                     if rel.get("scheduled"):
                         sys.stderr.write(f"☀ {summary} · switching via {rel['label']} (/resume {new_sid})...\n")
                         return 2
-                # Clean up unused fork if savings <12% or reload didn't schedule (fail open to native /compact)
+                # Clean up unused fork + orphaned memory manifest if savings <12% or reload didn't schedule
                 fp = res.get("fork_path")
                 if isinstance(fp, str) and fp:
                     try:
                         Path(fp).unlink(missing_ok=True)
                     except OSError:
                         pass
+                if new_sid:
+                    unlink_session_memory(new_sid, cwd=str(event.get("cwd") or ""))
         except Exception as exc:
             _debug(cfg, f"manual pre-compact replace fail-open: {request_error(exc)}")
 
@@ -1120,6 +1169,19 @@ def handle_pre_compact(event: dict[str, Any]) -> int:
     doc, latest_user = extract_transcript_lines(tp, max_chars=48_000)
     if not doc or (len(doc.splitlines()) < 20 and len(doc) < 3000):
         return 0
+    # Archive pre-compaction transcript excerpt into lossless memory bank before native/auto compaction!
+    try:
+        record_memory_artifact(
+            session_id,
+            kind="compacted_history",
+            label=f"Pre-compact snapshot ({trigger or 'auto'} · {(latest_user or '')[:70]})",
+            text=doc,
+            cwd=str(event.get("cwd") or ""),
+            tool_name="PreCompact",
+            keep_tail=True,
+        )
+    except Exception:
+        pass
 
     user_prompt = _load_session_prompt(session_id) or latest_user
     clean_inst = "" if custom_inst.lower() == "native" else re.sub(r"(?:^|\s)--native(?:\s|$)", " ", custom_inst, flags=re.IGNORECASE).strip()
@@ -1316,6 +1378,8 @@ def handle_stop(event: dict[str, Any]) -> dict[str, Any] | None:
                     Path(sh_fp).unlink(missing_ok=True)
                 except OSError:
                     pass
+            if sh_sid:
+                unlink_session_memory(sh_sid, cwd=cwd)
         except Exception as exc:
             _debug(cfg, f"early proactive auto-shake fail-open: {request_error(exc)}")
         return None
@@ -1368,6 +1432,8 @@ def handle_stop(event: dict[str, Any]) -> dict[str, Any] | None:
                         Path(sh_fp).unlink(missing_ok=True)
                     except OSError:
                         pass
+                if sh_sid:
+                    unlink_session_memory(sh_sid, cwd=cwd)
         except Exception as exc:
             _debug(cfg, f"proactive stop tier-1 shake skipped: {request_error(exc)}")
 
@@ -1390,6 +1456,8 @@ def handle_stop(event: dict[str, Any]) -> dict[str, Any] | None:
                     Path(fork_path).unlink(missing_ok=True)
                 except OSError:
                     pass
+            if new_sid:
+                unlink_session_memory(new_sid, cwd=cwd)
             return None
         saved_disp = max(0, pre_t - post_t)
         pct_disp = (100.0 * saved_disp / pre_t) if pre_t > 0 else 0.0
@@ -1410,6 +1478,8 @@ def handle_stop(event: dict[str, Any]) -> dict[str, Any] | None:
                     Path(fork_path).unlink(missing_ok=True)
                 except OSError:
                     pass
+            if new_sid:
+                unlink_session_memory(new_sid, cwd=cwd)
             return None
         # Seed cooldown on the new fork too so chained Stop events never immediately re-compact
         _write_secure(
@@ -1510,7 +1580,7 @@ def _spawn_exit_shake_worker(transcript_path: str, reason: str, cwd: str) -> boo
 
 
 def handle_session_end(event: dict[str, Any]) -> bool:
-    """Cleans up per-session temp state and optionally launches a detached exit-shake worker."""
+    """Cleans up per-session temp state, spawns exit-shake worker first, then prunes expired cache."""
     session_id = str(event.get("session_id") or "")
     if session_id:
         for p in (_session_state_path(session_id), _compact_anchor_path(session_id)):
@@ -1519,38 +1589,187 @@ def handle_session_end(event: dict[str, Any]) -> bool:
             except OSError:
                 pass
         clear_shape_state(session_id)
-    prune_expired_spills()
 
+    spawned = False
     cfg, _ = load_effective_config()
-    if not cfg.get("enabled", True) or not cfg.get("shake_on_exit", True):
-        return False
+    if cfg.get("enabled", True) and cfg.get("shake_on_exit", True):
+        skip_handoff = False
+        if session_id:
+            try:
+                from sunbeam_reload import is_reload_handoff_active  # noqa: E402
 
-    if session_id:
+                if is_reload_handoff_active(session_id):
+                    _debug(cfg, f"skip exit-shake on reload handoff for {session_id}")
+                    skip_handoff = True
+            except Exception:
+                pass
+
+        reason = str(event.get("reason") or "").strip().lower()
+        tp = str(event.get("transcript_path") or "").strip()
+        if not skip_handoff and reason in _TRUE_EXIT_REASONS and tp and Path(tp).is_file():
+            min_tok = int(cfg.get("shake_min_context_tokens", 80000))
+            ctx_tokens = estimate_context_tokens(event)
+            if min_tok <= 0 or ctx_tokens >= min_tok:
+                spawned = _spawn_exit_shake_worker(tp, reason, str(event.get("cwd") or ""))
+            else:
+                _debug(cfg, f"skip exit-shake below threshold ({ctx_tokens} < {min_tok})")
+
+    # Opportunistic cache pruning runs AFTER spawning exit-shake worker so it can never starve the 3s timeout!
+    prune_expired_spills()
+    prune_expired_memory()
+    return spawned
+
+
+def _extract_pending_subagent_prompt(transcript_path: str, agent_type: str) -> str:
+    """
+    Recovers the subagent's `prompt`/`description` from the latest `Agent`/`Task` `tool_use` call
+    in the tail of `transcript_path` (since Claude Code's `SubagentStart` payload omits prompt text).
+    """
+    p = Path(transcript_path)
+    if not p.is_file():
+        return ""
+    want_type = agent_type.strip().lower()
+    fallback = ""
+    for ln in reversed(_tail_lines(p, MAX_LIVE_TURN_TAIL_BYTES)):
+        if '"tool_use"' not in ln:
+            continue
         try:
-            from sunbeam_reload import is_reload_handoff_active  # noqa: E402
-
-            if is_reload_handoff_active(session_id):
-                _debug(cfg, f"skip exit-shake on reload handoff for {session_id}")
-                return False
+            obj = json.loads(ln)
         except Exception:
-            pass
+            continue
+        if not isinstance(obj, dict) or obj.get("isSidechain"):
+            continue
+        msg = obj.get("message") if isinstance(obj.get("message"), dict) else obj
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for blk in reversed(content):
+            if not isinstance(blk, dict) or blk.get("type") != "tool_use":
+                continue
+            tname = str(blk.get("name") or "")
+            if tname not in ("Agent", "Task"):
+                continue
+            inp = blk.get("input") if isinstance(blk.get("input"), dict) else {}
+            st = str(inp.get("subagent_type") or inp.get("agent_type") or "").strip().lower()
+            desc = str(inp.get("description") or "").strip()
+            pr = str(inp.get("prompt") or "").strip()
+            combined = f"{desc}: {pr}" if (desc and pr and desc not in pr) else (pr or desc)
+            if not combined:
+                continue
+            if want_type and st == want_type:
+                return combined[:800]
+            if not fallback:
+                fallback = combined[:800]
+    return fallback
 
-    reason = str(event.get("reason") or "").strip().lower()
-    if reason not in _TRUE_EXIT_REASONS:
-        return False
 
+def handle_subagent_start(event: dict[str, Any]) -> dict[str, Any] | None:
+    """
+    Subagent Spotlight (`SubagentStart` hook):
+      When Claude spawns a subagent, spotlights the parent session's relevant verbatim files,
+      errors, and decisions via one `effort="med"` `/v1/fold` pass (`prompt_cache=False` so it
+      never evicts the parent's Prefix-KV slot; 10s dedup cache for parallel subagent fan-out;
+      strict <=8s fail-open) and injects `additionalContext`.
+    """
+    cfg, _ = load_effective_config()
+    if not cfg.get("enabled", True) or not cfg.get("subagent_spotlight", True):
+        return None
     tp = str(event.get("transcript_path") or "").strip()
+    session_id = str(event.get("session_id") or "").strip()
     if not tp or not Path(tp).is_file():
-        return False
+        return None
 
-    min_tok = int(cfg.get("shake_min_context_tokens", 80000))
-    ctx_tokens = estimate_context_tokens(event)
-    if min_tok > 0 and ctx_tokens < min_tok:
-        _debug(cfg, f"skip exit-shake below threshold ({ctx_tokens} < {min_tok})")
-        return False
+    excerpt, latest_user = extract_transcript_lines(tp, max_chars=28_000)
+    if not excerpt or len(excerpt) < 1200:
+        return None
+    ex_lines = split_lines_lf(excerpt)
+    if len(ex_lines) < 24:
+        return None
 
-    cwd = str(event.get("cwd") or "")
-    return _spawn_exit_shake_worker(tp, reason, cwd)
+    raw_type = str(event.get("agent_type") or event.get("agentType") or "subagent")
+    agent_type = redact_secret_text(strip_control(raw_type)).strip()[:64] or "subagent"
+    agent_prompt = str(event.get("prompt") or event.get("description") or "").strip()[:800]
+    if not agent_prompt:
+        agent_prompt = _extract_pending_subagent_prompt(tp, agent_type)
+    parent_prompt = _load_session_prompt(session_id) or latest_user
+
+    # 10s short-lived dedup cache so parallel subagent fan-out doesn't fire N identical fold calls
+    cache_key = hashlib.sha256(f"{session_id}:{agent_type}:{agent_prompt[:200]}:{excerpt[-4000:]}".encode("utf-8", errors="ignore")).hexdigest()[:20]
+    cache_path = STATE_DIR / f"subagent_brief_{cache_key}.txt"
+    cached_ctx = _read_secure(cache_path, max_age_s=10.0)
+    if cached_ctx:
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "SubagentStart",
+                "additionalContext": cached_ctx,
+            }
+        }
+
+    q_parts = [f"Subagent ({agent_type}) starting — preserve key file paths, symbols, constraints, errors, and decisions from the parent session."]
+    if agent_prompt:
+        q_parts.append(f"Subagent task: {redact_secret_text(agent_prompt)}")
+    if parent_prompt:
+        q_parts.append(f"Parent goal: {redact_secret_text(parent_prompt)[:600]}")
+    query = "\n".join(q_parts)
+
+    timeout_s = min(8.0, max(2.0, float(cfg["timeout_ms"]) / 1000.0))
+    sub_sid = f"{session_id}:subagent" if session_id else ""
+    try:
+        res = call_sunbeam_fold(
+            base_url=str(cfg["url"]),
+            document=excerpt,
+            query=query,
+            effort="med",
+            budget=0.28,
+            session_id=sub_sid,
+            timeout_s=timeout_s,
+            api_key=str(cfg.get("api_key") or ""),
+            prompt_cache=False,
+        )
+    except Exception as exc:
+        _debug(cfg, f"subagent-start fail-open: {request_error(exc)}")
+        return None
+
+    if not isinstance(res, dict) or str(res.get("abstention_tier") or "") == "no_hits":
+        return None
+    lat_ms = max(0.0, float(res.get("latency_ms") or 0.0))
+    k_mask = keep_mask_from_fold_response(ex_lines, res, 0.28, dynamic_prob=True, preserve_json_envelope=False)
+    if k_mask is not None:
+        folded, shown, _ = render_masked_lines(ex_lines, k_mask, include_line_numbers=False)
+        n_kept = len(shown)
+    else:
+        folded = str(res.get("folded_document") or "").strip()
+        n_kept = max(0, int(res.get("n_kept") or 0))
+    if not folded or n_kept <= 0:
+        return None
+    if len(folded) > 4800:
+        cut = folded.rfind("\n", 0, 4800)
+        folded = folded[: cut if cut > 2400 else 4800] + "\n... [truncated]"
+
+    _record_stat({
+        "ts": round(time.time(), 1),
+        "event": "subagent_spotlight",
+        "tool": f"SubagentStart:{agent_type}",
+        "n_lines": len(ex_lines),
+        "n_kept": n_kept,
+        "compression_pct": round(100.0 * (1.0 - min(n_kept, len(ex_lines)) / max(1, len(ex_lines))), 1),
+        "est_tokens_saved": max(0, (len(excerpt) - len(folded)) // 4),
+        "effort": "med",
+        "latency_ms": round(lat_ms, 1),
+        "tokens_in": int(res.get("tokens_in") or 0),
+        "cached_tokens": int(res.get("cached_tokens") or 0),
+    })
+    ctx = (
+        f"[Sunbeam · Parent Context Spotlight for {agent_type} · {n_kept}/{len(ex_lines)} lines · {lat_ms:.0f}ms]\n"
+        f"{folded}"
+    )
+    _write_secure(cache_path, ctx)
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "SubagentStart",
+            "additionalContext": ctx,
+        }
+    }
 
 
 def main() -> int:
@@ -1569,6 +1788,10 @@ def main() -> int:
                 sys.stdout.write(json.dumps(out))
         elif mode == "post-tool":
             out = handle_post_tool(event)
+            if out is not None:
+                sys.stdout.write(json.dumps(out))
+        elif mode == "subagent-start":
+            out = handle_subagent_start(event)
             if out is not None:
                 sys.stdout.write(json.dumps(out))
         elif mode == "pre-compact":

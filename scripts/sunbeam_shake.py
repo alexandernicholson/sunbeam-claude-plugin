@@ -61,6 +61,7 @@ from sunbeam_client import (  # noqa: E402
     write_secure,
 )
 from sunbeam_config import load_effective_config  # noqa: E402
+from sunbeam_memory import link_parent_session, record_memory_artifact  # noqa: E402
 
 CLAUDE_PROJECTS_DIR = Path.home() / ".claude" / "projects"
 
@@ -1208,6 +1209,30 @@ def shake_session(
             )
             fork_path = path.parent / f"{new_sid}.jsonl"
             _write_jsonl_atomic(fork_path, out_lines)
+            sh_cwd = next((str(r.get("cwd") or "") for r in rows if isinstance(r, dict) and r.get("cwd")), "")
+            # Archive actually-folded shaken tool outputs (uses real `results` + `raw_text` keys!)
+            try:
+                for c, out_text, *_rest in results:
+                    if out_text is None or not isinstance(c, dict):
+                        continue
+                    raw_c = str(c.get("raw_text") or "")
+                    if len(raw_c) >= 400:
+                        c_lbl = str(c.get("file_path") or c.get("tool_name") or "tool")
+                        record_memory_artifact(
+                            orig_sid,
+                            kind="shaken_tool",
+                            label=c_lbl,
+                            text=raw_c,
+                            cwd=sh_cwd,
+                            tool_name=str(c.get("tool_name") or ""),
+                        )
+            except Exception:
+                pass
+            # Always link child fork lineage in its own try block so archival errors never sever recall!
+            try:
+                link_parent_session(new_sid, orig_sid, cwd=sh_cwd)
+            except Exception:
+                pass
             record_stat(
                 {
                     "ts": round(time.time(), 1),
@@ -1264,6 +1289,25 @@ def shake_session(
                 "reason": "Session file changed right before commit; aborted safely.",
             }
         _write_jsonl_atomic(path, out_lines)
+        # Also archive pre-shaken tool outputs on in-place exit-shake so `sunbeam_recall` stays lossless!
+        try:
+            sh_cwd = next((str(r.get("cwd") or "") for r in rows if isinstance(r, dict) and r.get("cwd")), "")
+            for c, out_text, *_rest in results:
+                if out_text is None or not isinstance(c, dict):
+                    continue
+                raw_c = str(c.get("raw_text") or "")
+                if len(raw_c) >= 400:
+                    c_lbl = str(c.get("file_path") or c.get("tool_name") or "tool")
+                    record_memory_artifact(
+                        orig_sid,
+                        kind="shaken_tool",
+                        label=c_lbl,
+                        text=raw_c,
+                        cwd=sh_cwd,
+                        tool_name=str(c.get("tool_name") or ""),
+                    )
+        except Exception:
+            pass
         record_stat(
             {
                 "ts": round(time.time(), 1),
@@ -2016,6 +2060,10 @@ def compact_session(
         summary_parts.append(
             f"\n### [Sunbeam Verbatim Evidence]\n{evidence}\n[/Sunbeam Verbatim Evidence]"
         )
+    summary_parts.append(
+        "\n> *Lossless Memory:* All verbatim pre-compaction turns and folded tool outputs are archived — "
+        "call `sunbeam_recall(query)` anytime to recover exact dropped lines."
+    )
     summary_text = "\n".join(summary_parts)
 
     # Gather non-sidechain metadata from source session; anchor logicalParentUuid to active leaf
@@ -2171,6 +2219,31 @@ def compact_session(
 
     fork_path = path.parent / f"{new_sid}.jsonl"
     _write_jsonl_atomic(fork_path, [json.dumps(r, ensure_ascii=False, separators=(",", ":")) for r in out_rows])
+
+    # Archive verbatim pre-compaction history in ~32 KB turn-aligned chunks (never middle-truncated!)
+    # and link fork lineage in its own try block so `sunbeam_recall` is 100% lossless across compactions.
+    cmp_cwd = str(meta.get("cwd") or "")
+    try:
+        if doc_text and doc_text.strip():
+            hist_chunks = _split_lines_into_chunks(doc_text, max_chunk_chars=32_000)
+            n_hc = len(hist_chunks)
+            for ci, hc in enumerate(hist_chunks, 1):
+                part_tag = f" part {ci}/{n_hc}" if n_hc > 1 else ""
+                record_memory_artifact(
+                    orig_sid,
+                    kind="compacted_history",
+                    label=f"Pre-compact history ({len(turns)} turns{part_tag} · {latest_goal[:70]})",
+                    text=hc,
+                    cwd=cmp_cwd,
+                    tool_name="compact",
+                    keep_tail=True,
+                )
+    except Exception:
+        pass
+    try:
+        link_parent_session(new_sid, orig_sid, cwd=cmp_cwd)
+    except Exception:
+        pass
 
     est_saved = max(0, pre_tokens - post_tokens)
     record_stat(

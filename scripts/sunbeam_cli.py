@@ -539,7 +539,9 @@ def render_status(
     else:
         rep_s = "○ Off"
     lines.extend(b.row_wrap("Replace /compact", rep_s))
-    lines.extend(b.row_wrap("MCP + Scout", "● 6 spotlight tools (incl. sunbeam_find) + sunbeam-scout"))
+    sub_on = bool(cfg.get("subagent_spotlight", True))
+    lines.extend(b.row_wrap("Subagent Spotlight", "● On (parent context brief on SubagentStart)" if sub_on else "○ Off"))
+    lines.extend(b.row_wrap("MCP + Scout", "● 8 spotlight tools (find, diff, recall, focus...) + sunbeam-scout"))
 
     rows = _load_local_stats()
     lines.append(b.mid("Your Session Savings"))

@@ -452,8 +452,9 @@ class TestSunbeamV08(unittest.TestCase):
             )
             self.assertFalse(is_err)
             self.assertIn("spotlight_l12", txt)
-            self.assertEqual(srv.spotlight_calls, 1)
-            self.assertEqual(srv.last_spotlight["thinking"], "low")
+            self.assertIn("cross-file pass", txt)
+            # Stage 1 (low) + Stage 2 single-pass cross-file spotlight (high) = 2 /v1/spotlight calls total!
+            self.assertEqual(srv.spotlight_calls, 2)
             # Pinned explicitly named file MUST appear #1 with `pinned` tag!
             self.assertIn("1. `weird_notes.txt`", txt)
             self.assertIn("pinned", txt)

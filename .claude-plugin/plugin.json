@@ -1,7 +1,7 @@
 {
   "name": "sunbeam",
-  "version": "0.9.0",
-  "description": "Unshackled model-first attention-trained context folding for Claude Code: probability-driven dynamic budgeting, region-level Dual-Probe Spotlight compaction + supersedeReads, early lossless auto-shake, full-file 2-stage sunbeam_find with Prefix-KV sharing, zero-wrapper instant in-place reload, native UI/TUI, 6 MCP tools, and sunbeam-scout.",
+  "version": "1.0.0",
+  "description": "Unshackled model-first attention-trained context folding for Claude Code: probability-driven live PostToolUse folding, single-pass cross-file spotlight (find & diff), infinite lossless working memory (sunbeam_recall), SubagentStart handoff, region-level Dual-Probe instant compact + instant reload, 8 MCP tools, and sunbeam-scout.",
   "icon": ".claude-plugin/icon.png",
   "author": {
     "name": "Alexander Nicholson",
