@@ -591,7 +591,7 @@ def _try_local_slash_command(event: dict[str, Any]) -> dict[str, Any] | None:
         cwd = str(event.get("cwd") or "")
         tp = str(event.get("transcript_path") or "")
         sid = str(event.get("session_id") or "")
-        box_w = sunbeam_cli.get_panel_width()
+        box_w = sunbeam_cli.get_panel_width(gutter=8)
         if sub == "status":
             text, _ = sunbeam_cli.render_status(width=box_w, color_mode="never", cwd=cwd)
         elif sub == "config":

@@ -97,7 +97,7 @@ def _safe_float(v: Any, default: float = 0.0) -> float:
         return default
 
 
-def get_panel_width(explicit: int | None = None) -> int:
+def get_panel_width(explicit: int | None = None, *, gutter: int = 2) -> int:
     """Computes responsive box width (48..104 cols), defaulting to 70 when non-TTY (fits indented 80-col CC panes)."""
     if explicit is not None:
         return max(48, min(104, int(explicit)))
@@ -109,18 +109,19 @@ def get_panel_width(explicit: int | None = None) -> int:
                 return max(48, min(104, v))
         except ValueError:
             pass
+    g = max(2, int(gutter))
     raw_cols = os.environ.get("COLUMNS", "").strip()
     if raw_cols:
         try:
             v = int(raw_cols)
             if v >= 40:
-                return max(48, min(104, v - 2))
+                return max(48, min(104, v - g))
         except ValueError:
             pass
     try:
         if sys.stdout.isatty():
             cols = shutil.get_terminal_size((80, 24)).columns
-            return max(48, min(104, cols - 2))
+            return max(48, min(104, cols - g))
     except OSError:
         pass
     return 70
