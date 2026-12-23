@@ -83,7 +83,13 @@ def _run_claude(mode: str, *, model: str = "sonnet") -> dict[str, Any]:
     wall_s = time.monotonic() - t0
     if proc.returncode != 0:
         raise RuntimeError(f"claude ({mode}) exited {proc.returncode}: {(proc.stderr or proc.stdout)[:400]}")
-    data = json.loads(proc.stdout)
+    parsed = json.loads(proc.stdout)
+    if isinstance(parsed, list):
+        data = next((e for e in reversed(parsed) if isinstance(e, dict) and e.get("type") == "result"), {})
+    elif isinstance(parsed, dict):
+        data = parsed
+    else:
+        data = {}
     text = str(data.get("result") or "")
     usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
     in_tok = int(usage.get("input_tokens") or 0)

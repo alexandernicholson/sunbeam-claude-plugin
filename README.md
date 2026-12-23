@@ -188,6 +188,16 @@ python3 tests/bench_e2e_claude.py   # Real `claude -p` head-to-head shootout (Ra
 claude plugin validate .
 ```
 
+### Real `claude -p` Head-to-Head Shootout (`sonnet`, 3-file architectural trace on this repo)
+
+| Metric | Raw Claude Code | **Sunbeam `v1.0.0`** | Delta |
+| :--- | :---: | :---: | :---: |
+| **Ground-Truth Accuracy** | `8/8` | **`8/8`** | `0%` loss |
+| **Total Input Tokens** | `144,963` | **`96,766`** | **`-33.2%`** |
+| **Uncached / Written Tokens** | `23,322` | **`14,981`** | **`-35.8%`** |
+| **Claude API Cost (USD)** | `$0.1257` | **`$0.0883`** | **`-29.8%`** |
+| **Wall-Clock Latency** | `24.3 s` | **`19.2 s`** | **`-21.0%` faster** |
+
 ## License
 
 Apache-2.0
