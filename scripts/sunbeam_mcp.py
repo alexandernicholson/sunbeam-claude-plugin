@@ -2,15 +2,17 @@
 """
 Sunbeam Zero-Dependency Stdio MCP Server for Claude Code (pure Python 3 stdlib, JSON-RPC 2.0).
 
-Exposes 5 context-spotlight tools that share the active session's Prefix-KV cache with hooks:
-  1. `sunbeam_focus_file`    — Fold a large file to relevant lines + AST skeleton (`/v1/fold`)
-  2. `sunbeam_ask_many`      — Batch 1–20 questions on one file in one prefill (`/v1/spotlight`)
-  3. `sunbeam_search_repo`   — Attention-rank repository files & exact lines (`/v1/fold`)
-  4. `sunbeam_focus_log`     — Isolate root-cause errors & stack traces in huge logs (`/v1/fold`)
-  5. `sunbeam_shake_session` — Estimate savings or create a shaken/compacted resumable fork
+Exposes 6 context-spotlight tools that share the active session's Prefix-KV cache with hooks:
+  1. `sunbeam_find`          — 2-stage semantic cascade: L12 full-tree rank → parallel L16/L20 heat spans
+  2. `sunbeam_focus_file`    — Fold a large file to relevant lines + AST skeleton (`/v1/fold`)
+  3. `sunbeam_ask_many`      — Batch 1–20 questions on one file in one prefill (`/v1/spotlight`)
+  4. `sunbeam_search_repo`   — Attention-rank repository files & exact lines (powered by 2-stage cascade)
+  5. `sunbeam_focus_log`     — Isolate root-cause errors & stack traces in huge logs (`/v1/fold`)
+  6. `sunbeam_shake_session` — Estimate savings or create a shaken/compacted resumable fork
 """
 from __future__ import annotations
 
+import concurrent.futures
 import fnmatch
 import hashlib
 import json
@@ -37,6 +39,7 @@ from sunbeam_client import (  # noqa: E402
     render_low_conf_preview,
     request_error,
     select_hunk_lines_from_scores,
+    split_lines_lf,
     strip_ansi,
 )
 from sunbeam_config import VERSION, load_effective_config, parse_bool  # noqa: E402
@@ -75,31 +78,93 @@ SKIP_FILENAMES = frozenset(
         "package-lock.json",
         "yarn.lock",
         "pnpm-lock.yaml",
-        "Cargo.lock",
+        "cargo.lock",
         "uv.lock",
         "poetry.lock",
         "composer.lock",
-        "Gemfile.lock",
+        "gemfile.lock",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+        "credentials.json",
+        "secrets.yaml",
+        "secrets.yml",
+        "secrets.json",
     }
 )
+SKIP_SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".keystore", ".jks")
 _STOPWORDS = frozenset(
     {
-        "the", "and", "for", "with", "that", "this", "from", "where", "when", "what",
-        "which", "into", "about", "have", "does", "used", "using", "find", "show", "code",
-        "file", "files", "line", "lines", "are", "was", "were", "has", "had", "not", "all",
+        "is", "in", "on", "at", "to", "of", "or", "by", "an", "as", "be", "do", "if", "it",
+        "no", "so", "up", "we", "my", "how", "why", "can", "the", "and", "for", "with", "that",
+        "this", "from", "where", "when", "what", "which", "into", "about", "have", "does",
+        "used", "using", "find", "show", "code", "file", "files", "line", "lines", "are",
+        "was", "were", "has", "had", "not", "all", "also", "check", "implemented", "logic",
     }
 )
 _WORD_RE = re.compile(r"[\w]{2,}", re.UNICODE)
 _FOLDED_LINE_RE = re.compile(r"^\s*(\d+)\s*\|\s?(.*)$")
+_SYMBOL_DEF_RE = re.compile(
+    r"^\s*(?:export\s+(?:default\s+)?|pub(?:\([^)]*\))?\s+|async\s+|static\s+|virtual\s+)*"
+    r"(?:def|class|function|const|let|interface|type|enum|fn|struct|trait|impl|mod|func)\s+"
+    r"([A-Za-z_][A-Za-z0-9_]{1,48})\b"
+)
 _FALLBACK_SESSION_ID = f"mcp-{hashlib.sha256(f'{os.getcwd()}:{os.getpid()}:{time.time()}'.encode()).hexdigest()[:16]}"
 
 TOOLS_SPEC: list[dict[str, Any]] = [
     {
+        "name": "sunbeam_find",
+        "description": (
+            "Primary semantic codebase finder — use BEFORE broad Grep/Glob sweeps when locating features, "
+            "bugs, architecture, or symbols across the repo. Stage 1 ranks up to 2,000 workspace files "
+            "(paths + top-level symbols) in one fast L12 /v1/spotlight pass while always pinning explicitly "
+            "named files; Stage 2 localizes exact contiguous Lstart–Lend heat spans with enclosing signatures "
+            "in parallel so you can zoom directly with Read(path, offset, limit)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Semantic question, bug symptom, concept, or symbol to locate."},
+                "root": {"type": "string", "description": "Directory inside workspace to search (default: workspace root)."},
+                "glob": {"type": "string", "description": "Optional filename/path glob filter (e.g. '*.py', 'src/**/*.ts')."},
+                "max_files": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 25,
+                    "default": 5,
+                    "description": "Maximum Stage-1 candidate files to deep-localize in Stage 2 (default: 5).",
+                },
+                "top_k": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 15,
+                    "default": 5,
+                    "description": "Number of top-ranked files with heat spans to return (default: 5).",
+                },
+                "effort": {
+                    "type": "string",
+                    "enum": ["low", "med", "high"],
+                    "description": "Stage-2 localization depth tier (default: 'med' for fast L12->L16 cascade; pass 'high' for deepest scoring).",
+                },
+            },
+            "required": ["query"],
+        },
+        "annotations": {
+            "title": "Two-Stage Semantic Codebase Finder",
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
+    },
+    {
         "name": "sunbeam_focus_file",
         "description": (
-            "Extract the most relevant lines and enclosing code skeleton (imports, class/function signatures) "
-            "from a workspace source, config, or documentation file using Sunbeam attention-trained folding. "
-            "Warms the server Prefix-KV cache for fast follow-up queries on the same file."
+            "Use INSTEAD of raw full-file Read on large files (>150 lines) when looking for specific logic, "
+            "symbols, or config. Extracts query-relevant lines + enclosing AST signatures with exact 1-based "
+            "line numbers and warms the Prefix-KV cache. Follow up with narrow Read(path, offset, limit) "
+            "before calling Edit."
         ),
         "inputSchema": {
             "type": "object",
@@ -138,8 +203,9 @@ TOOLS_SPEC: list[dict[str, Any]] = [
     {
         "name": "sunbeam_ask_many",
         "description": (
-            "Answer 1 to 20 targeted questions against a single workspace file in one batched `/v1/spotlight` call. "
-            "Prefills the file once into Sunbeam's Prefix-KV cache and scores every question against the cached state."
+            "Use when you have 2–20 questions about one large file instead of multiple Read/Grep calls. "
+            "Prefills the file ONCE into Sunbeam's Prefix-KV cache via /v1/spotlight and returns exact "
+            "line-numbered evidence hunks for every question in a single pass."
         ),
         "inputSchema": {
             "type": "object",
@@ -191,8 +257,8 @@ TOOLS_SPEC: list[dict[str, Any]] = [
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 40,
-                    "default": 20,
-                    "description": "Maximum candidate files to score (default: 20).",
+                    "default": 10,
+                    "description": "Maximum Stage-1 candidate files to deep-localize (default: 10).",
                 },
                 "top_k": {
                     "type": "integer",
@@ -405,13 +471,7 @@ def _is_binary_bytes(sample: bytes) -> bool:
 
 
 def _split_lines_lf(text: str) -> list[str]:
-    """Consistent line splitting on LF / CRLF only (matches `enumerate(f, 1)` line numbering)."""
-    if not text:
-        return []
-    lines = text.replace("\r\n", "\n").split("\n")
-    if lines and lines[-1] == "":
-        lines.pop()
-    return lines
+    return split_lines_lf(text)
 
 
 def _read_text_file_safe(
@@ -722,9 +782,50 @@ def _handle_ask_many(args: dict[str, Any], cfg: dict[str, Any]) -> tuple[str, bo
     return out, False
 
 
+def _match_glob(rel_posix: str, name: str, glob_pat: str) -> bool:
+    """Matches POSIX relative path or filename against glob, including `**` zero-segment semantics."""
+    if not glob_pat:
+        return True
+    pat = glob_pat.replace("\\", "/")
+    if fnmatch.fnmatch(rel_posix, pat) or fnmatch.fnmatch(name, pat):
+        return True
+    if "/**/" in pat:
+        # `src/**/*.ts` must also match `src/app.ts`!
+        collapsed = pat
+        while "/**/" in collapsed:
+            collapsed = collapsed.replace("/**/", "/", 1)
+            if fnmatch.fnmatch(rel_posix, collapsed):
+                return True
+    if pat.startswith("**/") and fnmatch.fnmatch(rel_posix, pat[3:]):
+        return True
+    return False
+
+
+def _is_eligible_repo_file(p: Path, root_real: Path, glob_pat: str) -> bool:
+    name_l = p.name.lower()
+    if name_l in SKIP_FILENAMES or name_l.endswith((".min.js", ".min.css") + SKIP_SECRET_SUFFIXES):
+        return False
+    try:
+        rel_path = p.relative_to(root_real)
+    except ValueError:
+        return False
+    if any(part.startswith(".") or part in SKIP_DIRS for part in rel_path.parts):
+        return False
+    rel_posix = rel_path.as_posix()
+    if glob_pat and not _match_glob(rel_posix, p.name, glob_pat):
+        return False
+    try:
+        st = os.lstat(p)
+        if not stat.S_ISREG(st.st_mode) or st.st_size == 0 or st.st_size > MAX_REPO_FILE_BYTES:
+            return False
+    except OSError:
+        return False
+    return True
+
+
 def _discover_repo_files(root: Path, glob_pat: str = "") -> list[Path]:
     root_real = root.resolve()
-    cands: list[Path] = []
+    filtered: list[Path] = []
     used_git = False
     try:
         r = subprocess.run(
@@ -746,9 +847,9 @@ def _discover_repo_files(root: Path, glob_pat: str = "") -> list[Path]:
                     p = cand.resolve(strict=True)
                 except OSError:
                     continue
-                if root_real in p.parents and p.is_file():
-                    cands.append(p)
-                    if len(cands) >= MAX_REPO_DISCOVERY:
+                if root_real in p.parents and _is_eligible_repo_file(p, root_real, glob_pat):
+                    filtered.append(p)
+                    if len(filtered) >= MAX_REPO_DISCOVERY:
                         break
     except Exception:
         pass
@@ -762,44 +863,27 @@ def _discover_repo_files(root: Path, glob_pat: str = "") -> list[Path]:
                     continue
                 try:
                     pr = p.resolve(strict=True)
-                    if root_real in pr.parents and pr.is_file():
-                        cands.append(pr)
+                    if root_real in pr.parents and _is_eligible_repo_file(pr, root_real, glob_pat):
+                        filtered.append(pr)
                 except OSError:
                     continue
-                if len(cands) >= MAX_REPO_DISCOVERY:
+                if len(filtered) >= MAX_REPO_DISCOVERY:
                     break
-            if len(cands) >= MAX_REPO_DISCOVERY:
+            if len(filtered) >= MAX_REPO_DISCOVERY:
                 break
-
-    filtered: list[Path] = []
-    for p in cands:
-        if p.name in SKIP_FILENAMES or p.name.endswith(".min.js") or p.name.endswith(".min.css"):
-            continue
-        rel_path = p.relative_to(root_real)
-        # Never ingest dotfiles (.env, .npmrc, .git/*) or SKIP_DIRS even if untracked/tracked in git
-        if any(part.startswith(".") or part in SKIP_DIRS for part in rel_path.parts):
-            continue
-        rel = str(rel_path)
-        if glob_pat and not (fnmatch.fnmatch(rel, glob_pat) or fnmatch.fnmatch(p.name, glob_pat)):
-            continue
-        try:
-            st = os.lstat(p)
-            if not stat.S_ISREG(st.st_mode) or st.st_size == 0 or st.st_size > MAX_REPO_FILE_BYTES:
-                continue
-        except OSError:
-            continue
-        filtered.append(p)
     return filtered
 
 
 def _lexical_rank_candidates(files: list[Path], root_real: Path, query: str, limit: int) -> list[Path]:
-    q_toks = {t.lower() for t in _WORD_RE.findall(query) if t.lower() not in _STOPWORDS}
+    q_toks = {t.lower() for t in _WORD_RE.findall(query) if len(t) >= 3 and t.lower() not in _STOPWORDS}
+    if not q_toks:
+        q_toks = {t.lower() for t in _WORD_RE.findall(query) if t.lower() not in _STOPWORDS}
     if not q_toks:
         q_toks = {t.lower() for t in _WORD_RE.findall(query)}
     if not q_toks or len(files) <= limit:
         return files[:limit]
     scored: list[tuple[int, int, Path]] = []
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     for p in files:
         rel_l = str(p.relative_to(root_real)).lower()
         score = sum(4 for t in q_toks if t in rel_l)
@@ -826,18 +910,234 @@ def _lexical_rank_candidates(files: list[Path], root_real: Path, query: str, lim
     return [p for _, _, p in scored[:limit]]
 
 
-def _handle_search_repo(args: dict[str, Any], cfg: dict[str, Any]) -> tuple[str, bool]:
+def _extract_file_symbol_digest(p: Path, root_real: Path) -> str | None:
+    """Fast 4KB `O_NOFOLLOW | O_NONBLOCK` scan producing `rel_path :: sym1, sym2, ...` for Stage-1 ranking."""
+    rel = p.relative_to(root_real).as_posix()
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(p), flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_REPO_FILE_BYTES:
+                return None
+            with os.fdopen(fd, "rb") as f:
+                fd = -1
+                sample = f.read(4096)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+    except OSError:
+        return None
+    if _is_binary_bytes(sample):
+        return None
+    syms: list[str] = []
+    seen: set[str] = set()
+    for ln in sample.decode("utf-8", errors="ignore").splitlines():
+        m = _SYMBOL_DEF_RE.match(ln)
+        if m:
+            sym = m.group(1)
+            if sym not in seen:
+                seen.add(sym)
+                syms.append(sym)
+                if len(syms) >= 10:
+                    break
+    if syms:
+        return f"{rel} :: {', '.join(syms)}"[:180]
+    return rel[:180]
+
+
+def _find_explicitly_named_files(files: list[Path], root_real: Path, query: str) -> list[Path]:
+    """
+    Identifies files explicitly named by path or basename in `query` so Stage 1 NEVER drops them.
+    Prioritizes exact relative-path pins ahead of bare basenames and ignores ambiguous basenames (>3 matches).
+    """
+    q_low = query[:4000].lower()
+    rel_pins: list[Path] = []
+    name_groups: dict[str, list[Path]] = {}
+    for p in files:
+        rel = p.relative_to(root_real).as_posix().lower()
+        name = p.name.lower()
+        if rel in q_low and re.search(rf"(?<![a-z0-9_./\\-]){re.escape(rel)}(?![a-z0-9_./\\-])", q_low):
+            rel_pins.append(p)
+            continue
+        if len(name) >= 4 and ("." in name or name in ("makefile", "dockerfile", "cmakelists.txt")):
+            if name in q_low and re.search(rf"(?<![a-z0-9_./\\-]){re.escape(name)}(?![a-z0-9_./\\-])", q_low):
+                name_groups.setdefault(name, []).append(p)
+    out = list(rel_pins)
+    seen = set(out)
+    for matches in name_groups.values():
+        if len(matches) <= 3:
+            for p in matches:
+                if p not in seen:
+                    seen.add(p)
+                    out.append(p)
+    return out
+
+
+def _stage1_spotlight_rank_files(
+    files: list[Path],
+    root_real: Path,
+    query: str,
+    cfg: dict[str, Any],
+    limit: int,
+    timeout_s: float,
+    deadline: float,
+) -> tuple[list[tuple[Path, float, bool]], str, float, int, int]:
+    """
+    Stage 1 of `sunbeam_find`: scores up to 2,000 workspace files (`rel :: top symbols`) in
+    batched `effort="low"` `/v1/spotlight` passes within `deadline`, pinning explicitly named files.
+    Falls back cleanly to `_lexical_rank_candidates` if `/v1/spotlight` is unavailable.
+    """
+    pinned_order = _find_explicitly_named_files(files, root_real, query)
+    pinned_set = set(pinned_order)
+    catalog_by_path: dict[Path, str] = {}
+    unpinned: list[tuple[Path, str]] = []
+    for p in files:
+        dig = _extract_file_symbol_digest(p, root_real)
+        if dig is not None:
+            catalog_by_path[p] = dig
+            if p not in pinned_set:
+                unpinned.append((p, dig))
+    if not catalog_by_path:
+        return [], "empty", 0.0, 0, 0
+
+    pinned_items: list[tuple[Path, float, bool]] = [(p, 1.0, True) for p in pinned_order if p in catalog_by_path]
+
+    if not unpinned or len(pinned_items) >= limit:
+        return pinned_items[:limit], "pinned_only", 0.0, 0, 0
+
+    need = max(1, limit - len(pinned_items))
+    if len(unpinned) <= need:
+        return pinned_items + [(p, 0.5, False) for p, _ in unpinned], "all_fit", 0.0, 0, 0
+
+    batch_size = 500
+    scored_unpinned: list[tuple[Path, float, bool]] = []
+    stage1_lat = 0.0
+    stage1_tin = 0
+    stage1_tc = 0
+    probe = (
+        f"Rank which repository files are most likely to contain code, definitions, config, or tests for:\n"
+        f"{redact_secret_text(query)[:1200]}"
+    )
+
+    for b_idx in range(0, len(unpinned), batch_size):
+        rem = deadline - time.monotonic()
+        if rem <= 4.0:
+            break
+        chunk = unpinned[b_idx : b_idx + batch_size]
+        items = [d for _, d in chunk]
+        try:
+            sp = call_sunbeam_spotlight(
+                base_url=str(cfg["url"]),
+                items=items,
+                questions={"rank": {"probe": probe}},
+                effort="low",
+                budget=min(0.40, max(0.08, need / max(1, len(items)))),
+                session_id=f"{_active_session_id()}-find-s1-{b_idx // batch_size}",
+                timeout_s=min(timeout_s, 12.0, rem),
+                api_key=str(cfg.get("api_key") or ""),
+            )
+            ans = (sp.get("answers") or {}).get("rank") if isinstance(sp, dict) else None
+            arr = None
+            if isinstance(ans, dict):
+                for key in ("evidence_probs", "fused_scores", "scores"):
+                    v = ans.get(key)
+                    if isinstance(v, list) and len(v) == len(chunk):
+                        arr = v
+                        break
+                stage1_lat += float(ans.get("latency_ms") or 0.0)
+            usage = sp.get("usage") if isinstance(sp, dict) and isinstance(sp.get("usage"), dict) else {}
+            stage1_tin += int(usage.get("input_tokens") or 0)
+            stage1_tc += int(usage.get("cached_tokens") or 0)
+            if arr is None:
+                break
+            for (p, _), sc in zip(chunk, arr):
+                try:
+                    fv = float(sc)
+                    if not math.isfinite(fv):
+                        fv = 0.0
+                except (TypeError, ValueError):
+                    fv = 0.0
+                scored_unpinned.append((p, fv, False))
+        except Exception:
+            break
+
+    if scored_unpinned:
+        scored_unpinned.sort(key=lambda x: (-x[1], str(x[0])))
+        return (pinned_items + scored_unpinned[:need])[:limit], "spotlight_l12", stage1_lat, stage1_tin, stage1_tc
+
+    lex = _lexical_rank_candidates([p for p, _ in unpinned], root_real, query, need)
+    return (pinned_items + [(p, 0.5, False) for p in lex])[:limit], "lexical_fallback", stage1_lat, stage1_tin, stage1_tc
+
+
+def _merge_heat_spans(
+    lines: list[str],
+    ev_by_line: dict[int, float],
+    kept_lines: set[int],
+    *,
+    max_spans: int = 3,
+    max_lines: int = 28,
+) -> tuple[float, list[tuple[int, int, float, list[tuple[int, str]]]]]:
+    """Merges kept/high-scoring lines within gap <= 3 into contiguous 1-based `Lstart-Lend` heat spans."""
+    n = len(lines)
+    if n == 0:
+        return 0.0, []
+    peak_all = max((ev_by_line.get(i, 0.0) for i in range(n) if lines[i].strip()), default=0.0)
+    chosen = sorted(i for i in kept_lines if 0 <= i < n and lines[i].strip())
+    if not chosen:
+        ranked = sorted(
+            ((ev_by_line.get(i, 0.0), i) for i in range(n) if lines[i].strip()),
+            key=lambda x: (-x[0], x[1]),
+        )
+        chosen = sorted(i for _, i in ranked[: min(8, len(ranked))])
+    if not chosen:
+        return peak_all, []
+
+    groups: list[list[int]] = [[chosen[0]]]
+    for idx in chosen[1:]:
+        if idx - groups[-1][-1] <= 3:
+            groups[-1].append(idx)
+        else:
+            groups.append([idx])
+
+    span_objs: list[tuple[float, int, int, list[int]]] = []
+    for g in groups:
+        s_i, e_i = g[0], g[-1]
+        p_sc = max(ev_by_line.get(i, 0.0) for i in g)
+        # Fill tiny 1-2 line gaps inside a heat span for clean reading
+        span_indices = list(range(s_i, e_i + 1))
+        span_objs.append((p_sc, s_i + 1, e_i + 1, span_indices))
+
+    span_objs.sort(key=lambda x: (-x[0], x[1]))
+    selected = sorted(span_objs[:max_spans], key=lambda x: x[1])
+
+    out_spans: list[tuple[int, int, float, list[tuple[int, str]]]] = []
+    used_lines = 0
+    for p_sc, s1, e1, idxs in selected:
+        rem = max_lines - used_lines
+        if rem <= 0:
+            break
+        take = idxs[:rem]
+        used_lines += len(take)
+        out_spans.append((take[0] + 1, take[-1] + 1, p_sc, [(i + 1, lines[i]) for i in take]))
+    return peak_all, out_spans
+
+
+def _handle_find(args: dict[str, Any], cfg: dict[str, Any], *, tool_label: str = "sunbeam_find") -> tuple[str, bool]:
     query = str(args.get("query") or "").strip()
     if not query:
         return "`query` is required.", True
     root_s = str(args.get("root") or "").strip()
+    default_max = 5 if tool_label == "sunbeam_find" else 10
+    cap_max = 25 if tool_label == "sunbeam_find" else 40
+    default_effort = "med" if tool_label == "sunbeam_find" else str(cfg["effort"])
     try:
         root = _resolve_workspace_path(root_s, require_file=False) if root_s else _workspace_root()
         if not root.is_dir():
             return f"Directory not found: {root_s or root}", True
-        max_files = _opt_int(args, "max_files", 20, 1, 40) or 20
-        top_k = _opt_int(args, "top_k", 6, 1, 15) or 6
-        effort = _opt_effort(args, str(cfg["effort"]))
+        max_files = _opt_int(args, "max_files", default_max, 1, cap_max) or default_max
+        top_k = _opt_int(args, "top_k", 5 if tool_label == "sunbeam_find" else 6, 1, 15) or 5
+        effort = _opt_effort(args, default_effort)
     except Exception as exc:
         return str(exc), True
 
@@ -846,22 +1146,34 @@ def _handle_search_repo(args: dict[str, Any], cfg: dict[str, Any]) -> tuple[str,
     if not all_cands:
         return f"No searchable text files found under {root.name} (glob={glob_pat or '*'}).", False
 
-    cands = _lexical_rank_candidates(all_cands, root, query, max_files)
-    chunks: list[tuple[list[str], list[tuple[str, int, int, list[str]]]]] = []
-    cur_lines: list[str] = []
-    cur_map: list[tuple[str, int, int, list[str]]] = []
-    cur_bytes = 0
-    truncated_files = 0
-    total_chunk_chars = 0
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    t0 = time.monotonic()
+    timeout_s = max(5.0, float(cfg["timeout_ms"]) / 1000.0)
+    deadline = t0 + max(20.0, min(60.0, timeout_s * 3.5))
+    stage1_cands, s1_mode, s1_lat, s1_tin, s1_tc = _stage1_spotlight_rank_files(
+        all_cands, root, query, cfg, max_files, timeout_s, deadline
+    )
+    if not stage1_cands:
+        return "No readable non-binary files matched.", False
 
-    for p in cands:
+    # Stage 2: Parallel passage localization across Stage-1 winners (max_workers=3) within shared deadline
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fold_query = f"Find the most relevant definitions, logic, and evidence lines for:\n{redact_secret_text(query)[:1500]}"
+    sess_id = _active_session_id()
+
+    def _localize_one(
+        entry: tuple[int, Path, float, bool],
+    ) -> tuple[str, bool, float, float, list[tuple[int, int, float, list[tuple[int, str]]]], int, int, float, int, int, str, bool]:
+        idx, p, s1_sc, is_pin = entry
+        rel = p.relative_to(root).as_posix()
+        rem = deadline - time.monotonic()
+        if rem <= 1.5:
+            return rel, is_pin, s1_sc, 0.0, [], 0, 0, 0.0, 0, 0, "deadline", False
         try:
             fd = os.open(str(p), flags)
             try:
                 st = os.fstat(fd)
                 if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_REPO_FILE_BYTES:
-                    continue
+                    return rel, is_pin, s1_sc, 0.0, [], 0, 0, 0.0, 0, 0, "", False
                 with os.fdopen(fd, "rb") as f:
                     fd = -1
                     raw = f.read(MAX_REPO_FILE_BYTES + 1)
@@ -869,119 +1181,150 @@ def _handle_search_repo(args: dict[str, Any], cfg: dict[str, Any]) -> tuple[str,
                 if fd >= 0:
                     os.close(fd)
             if len(raw) > MAX_REPO_FILE_BYTES or _is_binary_bytes(raw):
-                continue
+                return rel, is_pin, s1_sc, 0.0, [], 0, 0, 0.0, 0, 0, "", False
             flines = _split_lines_lf(raw.decode("utf-8", errors="ignore"))
         except OSError:
-            continue
+            return rel, is_pin, s1_sc, 0.0, [], 0, 0, 0.0, 0, 0, "", False
         if not flines:
-            continue
-        rel = str(p.relative_to(root))
-        flines_capped = flines[:400]
-        block_bytes = sum(len(x) + 1 for x in flines_capped) + len(rel) + 20
-        if cur_lines and (len(cur_lines) + len(flines_capped) + 1 > 3500 or cur_bytes + block_bytes > 200_000):
-            chunks.append((cur_lines, cur_map))
-            if len(chunks) >= 3:
-                break
-            cur_lines, cur_map, cur_bytes = [], [], 0
-        if len(flines) > 400:
-            truncated_files += 1
-        start_idx = len(cur_lines) + 1
-        cur_lines.append(f"=== FILE: {rel} ===")
-        cur_lines.extend(flines_capped)
-        cur_map.append((rel, start_idx, start_idx + len(flines_capped), flines_capped))
-        cur_bytes += block_bytes
-    if cur_lines and len(chunks) < 3:
-        chunks.append((cur_lines, cur_map))
+            return rel, is_pin, s1_sc, 0.0, [], 0, 0, 0.0, 0, 0, "", False
 
-    if not chunks:
-        return "No readable non-binary files matched.", False
-
-    timeout_s = max(4.0, float(cfg["timeout_ms"]) / 1000.0)
-    file_ranks: list[tuple[float, str, list[tuple[int, float, str]]]] = []
-    tot_lat = 0.0
-    tot_lines = 0
-    tot_tokens_in = 0
-    tot_cached = 0
-    saw_scores = False
-
-    for idx, (clines, cmap) in enumerate(chunks):
-        doc_chunk = "\n".join(clines)
-        tot_lines += len(clines)
-        total_chunk_chars += len(doc_chunk)
+        was_capped = len(flines) > 1200
+        capped = flines[:1200]
+        doc = "\n".join(capped)
         try:
             res = call_sunbeam_fold(
                 base_url=str(cfg["url"]),
-                document=doc_chunk,
-                query=f"Find the most relevant repository files and definitions for:\n{redact_secret_text(query)[:1500]}",
+                document=doc,
+                query=f"File: {rel}\n{fold_query}",
                 effort=effort,
-                budget=0.15,
-                session_id=f"{_active_session_id()}-repo-{idx}",
-                timeout_s=timeout_s,
+                budget=0.18,
+                session_id=f"{sess_id}-find-s2-{idx}",
+                timeout_s=min(timeout_s, max(2.0, rem)),
                 api_key=str(cfg.get("api_key") or ""),
                 include_dependencies=True,
             )
         except Exception as exc:
-            return f"{request_error(exc)} Fall back to Grep/Glob.", True
+            return rel, is_pin, s1_sc, 0.0, [], len(capped), len(doc), 0.0, 0, 0, request_error(exc), was_capped
 
-        tot_lat += float(res.get("latency_ms") or 0.0)
-        tot_tokens_in += int(res.get("tokens_in") or 0)
-        tot_cached += int(res.get("cached_tokens") or 0)
+        lat = float(res.get("latency_ms") or 0.0)
+        tin = int(res.get("tokens_in") or 0)
+        tc = int(res.get("cached_tokens") or 0)
         ev_by_line: dict[int, float] = {}
+        kept_set: set[int] = set()
         raw_scores = res.get("scores")
         if isinstance(raw_scores, list) and raw_scores:
-            saw_scores = True
             for e in raw_scores:
-                if isinstance(e, dict) and isinstance(e.get("line"), int):
-                    ev_by_line[e["line"]] = float(e.get("evidence_prob") or 0.0)
+                if (
+                    isinstance(e, dict)
+                    and isinstance(e.get("line"), int)
+                    and not isinstance(e.get("line"), bool)
+                ):
+                    lidx = e["line"]
+                    try:
+                        fv = float(e.get("evidence_prob") or 0.0)
+                        if not math.isfinite(fv):
+                            fv = 0.0
+                    except (TypeError, ValueError):
+                        fv = 0.0
+                    ev_by_line[lidx] = fv
+                    if e.get("kept") is True:
+                        kept_set.add(lidx)
         elif isinstance(res.get("evidence_probs"), list) and res["evidence_probs"]:
-            saw_scores = True
             for i, pval in enumerate(res["evidence_probs"]):
-                ev_by_line[i] = float(pval or 0.0)
+                try:
+                    fv = float(pval or 0.0)
+                    if not math.isfinite(fv):
+                        fv = 0.0
+                except (TypeError, ValueError):
+                    fv = 0.0
+                ev_by_line[i] = fv
+        else:
+            return rel, is_pin, s1_sc, 0.0, [], len(capped), len(doc), lat, tin, tc, "missing_scores", was_capped
 
-        for rel, s_idx, e_idx, flines_c in cmap:
-            header_score = ev_by_line.get(s_idx - 1, 0.0)
-            scored_lines = [
-                (li - s_idx + 1, ev_by_line.get(li, 0.0), flines_c[li - s_idx])
-                for li in range(s_idx, e_idx)
-                if flines_c[li - s_idx].strip()
-            ]
-            scored_lines.sort(key=lambda x: (-x[1], x[0]))
-            peak = max(header_score, scored_lines[0][1] if scored_lines else 0.0)
-            file_ranks.append((peak, rel, scored_lines[:4]))
+        peak, spans = _merge_heat_spans(capped, ev_by_line, kept_set)
+        return rel, is_pin, s1_sc, peak, spans, len(capped), len(doc), lat, tin, tc, "", was_capped
 
-    if not saw_scores:
-        return "Sunbeam server omitted per-line evidence scores for repo ranking; fall back to Grep/Glob.", True
+    results: list[tuple[str, bool, float, float, list[tuple[int, int, float, list[tuple[int, str]]]], int, int, float, int, int, str, bool]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(3, len(stage1_cands))) as pool:
+        futs = [pool.submit(_localize_one, (i, p, sc, pin)) for i, (p, sc, pin) in enumerate(stage1_cands)]
+        for fut in concurrent.futures.as_completed(futs):
+            results.append(fut.result())
 
-    file_ranks.sort(key=lambda x: (-x[0], x[1]))
-    top = file_ranks[:top_k]
+    ranked: list[tuple[bool, float, float, str, list[tuple[int, int, float, list[tuple[int, str]]]], bool]] = []
+    tot_lines = 0
+    tot_chars = 0
+    tot_lat = s1_lat
+    tot_tin = s1_tin
+    tot_tc = s1_tc
+    errors: list[str] = []
+    timed_out_n = 0
+    saw_any_scores = False
 
-    trunc_note = f" · {truncated_files} capped at 400 ln" if truncated_files else ""
+    for rel, is_pin, s1_sc, peak, spans, n_ln, n_ch, lat, tin, tc, err, was_capped in results:
+        tot_lines += n_ln
+        tot_chars += n_ch
+        tot_lat += lat
+        tot_tin += tin
+        tot_tc += tc
+        if err == "deadline":
+            timed_out_n += 1
+            continue
+        if err:
+            errors.append(err)
+            continue
+        if spans or peak > 0.0:
+            saw_any_scores = True
+        if n_ln > 0:
+            ranked.append((is_pin, peak, s1_sc, rel, spans, was_capped))
+
+    if not saw_any_scores and errors:
+        first_err = errors[0]
+        if first_err == "missing_scores":
+            return "Sunbeam server omitted per-line evidence scores for repo ranking; fall back to Grep/Glob.", True
+        return f"{first_err} Fall back to Grep/Glob.", True
+
+    ranked.sort(key=lambda x: (not x[0], -x[1], -x[2], x[3]))
+    top = ranked[:top_k]
+    wall_ms = (time.monotonic() - t0) * 1000.0
+    to_note = f" · {timed_out_n} skipped at deadline" if timed_out_n else ""
     out_lines = [
-        f"[Sunbeam Repo Search · scored {len(file_ranks)}/{len(cands)} candidates "
-        f"(of {len(all_cands)} files, {tot_lines} lines{trunc_note}) · {effort} · {tot_lat:.0f}ms]"
+        f"[Sunbeam Find · 2-stage ({s1_mode} {len(all_cands)} files → {len(ranked)}/{len(stage1_cands)} localized → top {len(top)}{to_note}) "
+        f"· {effort} · {wall_ms:.0f}ms]"
     ]
-    for rank, (peak, rel, hits) in enumerate(top, 1):
-        out_lines.append(f"\n{rank}. `{rel}` (peak evidence={peak:.3f})")
-        for lno, prob, txt in hits:
-            out_lines.append(f"   L{lno} ({prob:.2f}): {txt[:160]}")
+    kept_total = 0
+    for rank_i, (is_pin, peak, _s1_sc, rel, spans, was_capped) in enumerate(top, 1):
+        pin_tag = " · pinned" if is_pin else ""
+        cap_tag = " · first 1200 lines scanned" if was_capped else ""
+        range_tags = ", ".join(f"L{s}–L{e}" for s, e, _, _ in spans) or "no hits"
+        out_lines.append(f"\n{rank_i}. `{rel}` [{range_tags} · peak={peak:.2f}{pin_tag}{cap_tag}]")
+        for s_ln, e_ln, sp_peak, sp_lines in spans:
+            if len(spans) > 1:
+                out_lines.append(f"   --- L{s_ln}–L{e_ln} (peak={sp_peak:.2f}) ---")
+            for lno, txt in sp_lines:
+                kept_total += 1
+                out_lines.append(f"   {lno}\u2192{txt[:180]}")
 
     out = "\n".join(out_lines)
     record_stat(
         {
             "ts": round(time.time(), 1),
-            "event": "mcp_search_repo",
-            "tool": "sunbeam_search_repo",
+            "event": f"mcp_{tool_label.replace('sunbeam_', '')}",
+            "tool": tool_label,
             "n_lines": tot_lines,
-            "n_kept": sum(len(h) for _, _, h in top),
-            "compression_pct": round(100.0 * (1.0 - sum(len(h) for _, _, h in top) / max(1, tot_lines)), 1),
-            "est_tokens_saved": max(0, (total_chunk_chars - len(out)) // 4),
+            "n_kept": kept_total,
+            "compression_pct": round(100.0 * (1.0 - kept_total / max(1, tot_lines)), 1),
+            "est_tokens_saved": max(0, (tot_chars - len(out)) // 4),
             "effort": effort,
-            "latency_ms": round(tot_lat, 1),
-            "tokens_in": tot_tokens_in,
-            "cached_tokens": tot_cached,
+            "latency_ms": round(wall_ms, 1),
+            "tokens_in": tot_tin,
+            "cached_tokens": tot_tc,
         }
     )
     return out, False
+
+
+def _handle_search_repo(args: dict[str, Any], cfg: dict[str, Any]) -> tuple[str, bool]:
+    return _handle_find(args, cfg, tool_label="sunbeam_search_repo")
 
 
 def _handle_focus_log(args: dict[str, Any], cfg: dict[str, Any]) -> tuple[str, bool]:
@@ -1180,9 +1523,12 @@ def handle_rpc_request(req: Any) -> dict[str, Any] | None:
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": "sunbeam", "version": VERSION},
                 "instructions": (
-                    "Sunbeam attention-trained context folding tools for focusing large files, "
-                    "batching multi-question reads over a cached Prefix-KV state, ranking repository files, "
-                    "triaging verbose logs, and shaking or compacting long sessions."
+                    "Sunbeam attention-trained context tools: prefer `sunbeam_find` for semantic repo discovery, "
+                    "`sunbeam_focus_file` / `sunbeam_ask_many` for large files (>150 lines), and `sunbeam_focus_log` "
+                    "for huge build/test logs. After locating exact line ranges, use narrow `Read(path, offset, limit)` "
+                    "(which bypasses folding) before editing. For folded Bash/Grep/MCP outputs with a spill pointer, "
+                    "read exact hidden ranges from the spill path instead of re-running commands. Always fail open "
+                    "to native Read/Grep/Glob if the server is offline."
                 ),
             },
         }
@@ -1210,6 +1556,7 @@ def handle_rpc_request(req: Any) -> dict[str, Any] | None:
 
         cfg, _ = load_effective_config()
         handlers = {
+            "sunbeam_find": _handle_find,
             "sunbeam_focus_file": _handle_focus_file,
             "sunbeam_ask_many": _handle_ask_many,
             "sunbeam_search_repo": _handle_search_repo,

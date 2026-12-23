@@ -217,6 +217,7 @@ class TestSunbeamMcpServer(unittest.TestCase):
         self.assertEqual(
             names,
             [
+                "sunbeam_find",
                 "sunbeam_focus_file",
                 "sunbeam_ask_many",
                 "sunbeam_search_repo",

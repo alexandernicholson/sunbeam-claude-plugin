@@ -224,7 +224,9 @@ def _tab_items(state: TuiState) -> list[tuple[str, str, Any]]:
             items.append((f"Preset: {pname}", "set_preset", pname))
         items.append(("Enabled", "toggle_enabled", None))
         items.append(("Effort", "cycle_effort", None))
+        items.append(("Stateful Shaping", "toggle_stateful_shaping", None))
         items.append(("Compact Anchor", "toggle_anchor", None))
+        items.append(("Early Auto-Shake", "toggle_auto_shake", None))
         items.append(("Exit Auto-Shake", "toggle_shake_exit", None))
         items.append(("Instant Reload", "toggle_auto_reload", None))
         items.append(("Replace /compact", "toggle_replace_compact", None))
@@ -444,9 +446,18 @@ def _draw_settings(
         elif act == "cycle_effort":
             ov_s = f" [{ov['effort']}]" if "effort" in ov else ""
             row_txt = f"Model Effort:     {cfg.get('effort')}  (click/Enter to cycle){ov_s}"
+        elif act == "toggle_stateful_shaping":
+            ov_s = f" [{ov['stateful_shaping']}]" if "stateful_shaping" in ov else ""
+            row_txt = f"[{'x' if cfg.get('stateful_shaping', True) else ' '}] Stateful Tool Shaping (dedup, re-ask, spills){ov_s}"
         elif act == "toggle_anchor":
             ov_s = f" [{ov['compact_anchor']}]" if "compact_anchor" in ov else ""
             row_txt = f"[{'x' if cfg.get('compact_anchor') else ' '}] PreCompact Anchor ({_fmt_pct(_safe_float(cfg.get('compact_budget'), 0.18))}){ov_s}"
+        elif act == "toggle_auto_shake":
+            ov_keys = [ov[k] for k in ("auto_shake_proactive", "auto_shake_tokens") if k in ov]
+            ov_s = f" [{', '.join(dict.fromkeys(ov_keys))}]" if ov_keys else ""
+            es_t = _safe_int(cfg.get("auto_shake_tokens"), 0)
+            es_lbl = f"{_fmt_tok(es_t)} tok" if es_t > 0 else "200k/100k"
+            row_txt = f"[{'x' if cfg.get('auto_shake_proactive', True) else ' '}] Early Lossless Auto-Shake ({es_lbl}, 0 turns lost){ov_s}"
         elif act == "toggle_shake_exit":
             ov_s = f" [{ov['shake_on_exit']}]" if "shake_on_exit" in ov else ""
             row_txt = f"[{'x' if cfg.get('shake_on_exit') else ' '}] Auto-Shake on Exit (≥{_fmt_tok(_safe_int(cfg.get('shake_min_context_tokens'), 80000))} tok){ov_s}"
@@ -593,6 +604,20 @@ def execute_action(state: TuiState, action: str, payload: Any) -> None:
             state.message = f"PreCompact anchor {'ON' if new_v else 'OFF'}."
             state.message_kind = "ok"
             return
+        if action == "toggle_stateful_shaping":
+            new_v = not bool(state.cfg.get("stateful_shaping", True))
+            update_setting("stateful_shaping", "on" if new_v else "off")
+            state.refresh(probe=False)
+            state.message = f"Stateful tool shaping {'ON' if new_v else 'OFF'}."
+            state.message_kind = "ok"
+            return
+        if action == "toggle_auto_shake":
+            new_v = not bool(state.cfg.get("auto_shake_proactive", True))
+            update_setting("auto_shake_proactive", "on" if new_v else "off")
+            state.refresh(probe=False)
+            state.message = f"Early lossless auto-shake {'ON' if new_v else 'OFF'}."
+            state.message_kind = "ok"
+            return
         if action == "toggle_shake_exit":
             new_v = not bool(state.cfg.get("shake_on_exit", True))
             update_setting("shake_on_exit", "on" if new_v else "off")
@@ -676,10 +701,12 @@ def execute_action(state: TuiState, action: str, payload: Any) -> None:
             tp = resolve_transcript_path("")
             if action == "run_estimate":
                 res = shake_session(tp, mode="estimate")
+                sup_n = _safe_int(res.get("superseded_blocks"), 0)
+                sup_s = f" ({sup_n} superseded reads · 0ms)" if sup_n > 0 else ""
                 state.action_output = [
                     f"Session:     {res['session_id']}",
                     f"Context:     ~{_fmt_tok(_safe_int(res.get('active_tokens'), 0))} tokens",
-                    f"Eligible:    {res['eligible_blocks']} bulky tool outputs",
+                    f"Eligible:    {res['eligible_blocks']} tool outputs{sup_s}",
                     f"Reclaimable: ~{_fmt_tok(_safe_int(res.get('est_tokens_savable'), 0))} tokens",
                 ]
                 state.message = "Estimated reclaimable context."
@@ -690,8 +717,10 @@ def execute_action(state: TuiState, action: str, payload: Any) -> None:
                     state.message = str(res.get("error") or res.get("reason") or "Shake failed.")
                     state.message_kind = "err"
                 elif res.get("new_session_id"):
+                    sup_n = _safe_int(res.get("superseded_blocks"), 0)
+                    sup_s = f" ({sup_n} superseded)" if sup_n > 0 else ""
                     state.action_output = [
-                        f"Shook {res['folded_blocks']} blocks (-~{_fmt_tok(_safe_int(res['est_tokens_saved']))} tok)",
+                        f"Shook {res['folded_blocks']} blocks{sup_s} (-~{_fmt_tok(_safe_int(res['est_tokens_saved']))} tok)",
                         f"Resume: {res['resume_cmd']}",
                     ]
                     state.message = f"Created shaken fork {res['new_session_id'][:8]}…"
@@ -702,8 +731,15 @@ def execute_action(state: TuiState, action: str, payload: Any) -> None:
                     state.message_kind = "info"
             else:
                 res = compact_session(tp)
+                extra = []
+                if res.get("ranking_mode") == "dual_probe_spotlight":
+                    extra.append(
+                        f"Dual-Probe:  {res.get('turns_verbatim', 0)} verbatim · "
+                        f"{res.get('turns_folded', 0)} folded · {res.get('turns_omitted', 0)} omitted"
+                    )
                 state.action_output = [
                     f"Compacted ~{_fmt_tok(_safe_int(res['pre_tokens']))} → ~{_fmt_tok(_safe_int(res['post_tokens']))} tok ({res['elapsed_ms']} ms)",
+                    *extra,
                     f"Preserved {res['preserved_turns']} recent turns + {res['touched_files']} modified files",
                     f"Resume: {res['resume_cmd']}",
                 ]

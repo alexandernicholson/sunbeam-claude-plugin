@@ -23,6 +23,7 @@ import sunbeam_config  # noqa: E402
 import sunbeam_hook  # noqa: E402
 import sunbeam_reload  # noqa: E402
 import sunbeam_shake  # noqa: E402
+import sunbeam_shape  # noqa: E402
 import sunbeam_statusline  # noqa: E402
 import sunbeam_tui  # noqa: E402
 
@@ -99,6 +100,7 @@ class TestSunbeamUiV04(unittest.TestCase):
         for p in (
             mock.patch.multiple(sunbeam_client, CACHE_DIR=cache, STATE_DIR=cache / "state", BACKUP_DIR=cache / "backups", LOCK_DIR=cache / "locks", STATS_FILE=cache / "stats.jsonl"),
             mock.patch.multiple(sunbeam_hook, CACHE_DIR=cache, STATE_DIR=cache / "state", LOCK_DIR=cache / "locks", STATS_FILE=cache / "stats.jsonl"),
+            mock.patch.multiple(sunbeam_shape, STATE_DIR=cache / "state", SPILL_DIR=cache / "spills", LOCK_DIR=cache / "locks"),
             mock.patch.multiple(sunbeam_reload, STATE_DIR=cache / "state", LOCK_DIR=cache / "locks"),
             mock.patch.multiple(sunbeam_shake, CLAUDE_PROJECTS_DIR=self.proj_root, BACKUP_DIR=cache / "backups", LOCK_DIR=cache / "locks", STATE_DIR=cache / "state"),
             mock.patch.object(sunbeam_cli, "STATS_FILE", cache / "stats.jsonl"),

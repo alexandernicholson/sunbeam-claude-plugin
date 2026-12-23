@@ -305,10 +305,11 @@ class TestSunbeamShakeAndCompact(unittest.TestCase):
             if "session_id" in r:
                 self.assertEqual(r["session_id"], new_sid)
 
-        # u2_tr folded AND toolUseResult mirrored
+        # u2_tr is superseded by later Edit on `/repo/app/cache.py` -> collapsed in 0ms AND toolUseResult mirrored!
         u2_row = by_uuid[self.ids["u2_tr"]]
         folded_val = u2_row["message"]["content"][0]["content"]
-        self.assertTrue(folded_val.startswith("[Sunbeam · Shake · Read"))
+        self.assertTrue(folded_val.startswith("[Sunbeam · Shake · Superseded Read(cache.py)"))
+        self.assertEqual(res.get("superseded_blocks"), 1)
         self.assertEqual(u2_row["toolUseResult"]["file"]["content"], folded_val)
 
         # Thinking signature byte-preserved
@@ -477,10 +478,22 @@ class TestSunbeamShakeAndCompact(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             sunbeam_shake.resolve_transcript_path("", cwd=str(unrelated_cwd))
 
-        # 4. Unreachable server returns ok=False + sanitized error (never claims "already lean"!)
+        # 4. Unreachable server returns ok=False + sanitized error for non-superseded tool outputs!
+        bash_sid = str(uuid.uuid4())
+        b_u1, b_a1, b_u2, b_a2, b_u3 = [str(uuid.uuid4()) for _ in range(5)]
+        big_bash = "\n".join(f"stdout_line_{i}: compiling module {i}" for i in range(150))
+        bash_rows = [
+            {"type": "user", "uuid": b_u1, "parentUuid": None, "sessionId": bash_sid, "message": {"role": "user", "content": "Build project"}},
+            {"type": "assistant", "uuid": b_a1, "parentUuid": b_u1, "sessionId": bash_sid, "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "tu_b1", "name": "Bash", "input": {"command": "make all"}}]}},
+            {"type": "user", "uuid": b_u2, "parentUuid": b_a1, "sessionId": bash_sid, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_b1", "content": big_bash}]}},
+            {"type": "assistant", "uuid": b_a2, "parentUuid": b_u2, "sessionId": bash_sid, "message": {"role": "assistant", "content": [{"type": "text", "text": "Build done."}]}},
+            {"type": "user", "uuid": b_u3, "parentUuid": b_a2, "sessionId": bash_sid, "message": {"role": "user", "content": "Now run tests"}},
+        ]
+        bash_tp = self.proj_dir / f"{bash_sid}.jsonl"
+        bash_tp.write_text("\n".join(json.dumps(r) for r in bash_rows) + "\n", encoding="utf-8")
         os.environ["SUNBEAM_URL"] = "http://127.0.0.1:1"
         os.environ["SUNBEAM_TIMEOUT_MS"] = "1000"
-        fail_res = sunbeam_shake.shake_session(self.tp, mode="fork", keep_recent_turns=1)
+        fail_res = sunbeam_shake.shake_session(bash_tp, mode="fork", keep_recent_turns=1)
         self.assertFalse(fail_res["ok"])
         self.assertTrue(fail_res.get("error"))
 

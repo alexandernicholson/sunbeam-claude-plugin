@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import sunbeam_cli  # noqa: E402
 import sunbeam_config  # noqa: E402
 import sunbeam_hook  # noqa: E402
+import sunbeam_shape  # noqa: E402
 
 
 class _MockSunbeamHandler(http.server.BaseHTTPRequestHandler):
@@ -174,6 +175,7 @@ class TestSunbeamPluginV2(unittest.TestCase):
         cache = Path(self.tmp.name) / "cache"
         for patcher in (
             mock.patch.multiple(sunbeam_hook, CACHE_DIR=cache, STATE_DIR=cache / "state", STATS_FILE=cache / "stats.jsonl"),
+            mock.patch.multiple(sunbeam_shape, STATE_DIR=cache / "state", SPILL_DIR=cache / "spills", LOCK_DIR=cache / "locks"),
             mock.patch.object(sunbeam_cli, "STATS_FILE", cache / "stats.jsonl"),
         ):
             patcher.start()
@@ -386,11 +388,12 @@ class TestSunbeamPluginV2(unittest.TestCase):
         self.assertIsNotNone(nh)
         self.assertIn("0/150 relevant lines", nh["hookSpecificOutput"]["updatedToolOutput"]["content"])
 
+        piped_doc = "\n".join(f"piped_grep_row_{i}: candidate entry {i}" for i in range(150))
         nh_piped = sunbeam_hook.handle_post_tool({
             "session_id": sid,
             "tool_name": "Bash",
             "tool_input": {"command": "cat CMakeLists.txt | grep MISSING"},
-            "tool_response": {"stdout": doc, "stderr": ""},
+            "tool_response": {"stdout": piped_doc, "stderr": ""},
         })
         self.assertIsNotNone(nh_piped)
         self.assertIn("0/150 relevant lines", nh_piped["hookSpecificOutput"]["updatedToolOutput"]["stdout"])
@@ -710,23 +713,25 @@ class TestSunbeamPluginV2(unittest.TestCase):
 
         # WebFetch uses preview fallback (never wipes to 0/N) on no_hits
         _MockSunbeamHandler.mode = "no_hits"
+        wf_nh_doc = "\n".join(f"Changelog release {i}: unrelated release note entry {i}" for i in range(150))
         wf_nh = sunbeam_hook.handle_post_tool({
             "session_id": sid,
             "tool_name": "WebFetch",
-            "tool_input": {"url": "https://docs.example.org/api", "prompt": "Find cursor pagination"},
-            "tool_response": {"result": big_doc},
+            "tool_input": {"url": "https://docs.example.org/changelog", "prompt": "Find cursor pagination"},
+            "tool_response": {"result": wf_nh_doc},
         })
         self.assertIsNotNone(wf_nh)
         self.assertIn("preview", wf_nh["hookSpecificOutput"]["updatedToolOutput"]["result"])
         _MockSunbeamHandler.mode = "hit"
 
         # 2. External MCP tool: folds text blocks, keeps image blocks verbatim, scrubs secret keys from query
+        gh_doc = "\n".join(f"Issue #42 comment {i}: reproducing timeout in worker pool {i}" for i in range(150))
         ext = sunbeam_hook.handle_post_tool({
             "session_id": sid,
             "tool_name": "mcp__github__get_issue",
             "tool_input": {"repo": "org/app", "issue": 42, "api_token": "SUPER_SECRET_SHOULD_NOT_APPEAR"},
             "tool_response": [
-                {"type": "text", "text": big_doc},
+                {"type": "text", "text": gh_doc},
                 {"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"},
             ],
         })

@@ -1,7 +1,7 @@
 {
   "name": "sunbeam",
-  "version": "0.5.1",
-  "description": "Full-stack attention-trained context folding for Claude Code: zero-wrapper instant in-place reload for compact/shake/restore, proactive auto-compact at 20% below autocompact window, manual /compact replacement, native /plugin userConfig, live statusLine, zero-LLM commands, mouse-enabled TUI, 5 MCP tools, and sunbeam-scout.",
+  "version": "0.8.0",
+  "description": "Full-stack attention-trained context folding for Claude Code: stateful cross-call tool shaping (dedup, re-ask auto-expand, test/JSON/diff shapers, spillback), deterministic supersedeReads + Dual-Probe Spotlight compaction, early lossless auto-shake, 2-stage semantic sunbeam_find, zero-wrapper instant in-place reload, native UI/TUI, 6 MCP tools, and sunbeam-scout.",
   "icon": ".claude-plugin/icon.png",
   "author": {
     "name": "Alexander Nicholson",
@@ -19,7 +19,6 @@
     "mcp",
     "hooks",
     "subagent",
-    "skill",
     "statusline",
     "tui"
   ],

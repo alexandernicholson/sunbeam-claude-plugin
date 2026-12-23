@@ -483,6 +483,12 @@ def render_status(
         else "○ Off"
     )
     lines.extend(b.row_wrap("Compact Anchor", anchor_s))
+    shaping_s = (
+        "● On (dedup, re-ask expand, test/JSON/diff shapers, spills)"
+        if cfg.get("stateful_shaping", True)
+        else "○ Off"
+    )
+    lines.extend(b.row_wrap("Stateful Shaping", shaping_s))
     shake_s = (
         f"● On · ≥{_fmt_tok(cfg['shake_min_context_tokens'])} tok → {_fmt_pct(cfg['shake_budget'])} (keep {cfg['shake_keep_recent_turns']} turns)"
         if cfg["shake_on_exit"]
@@ -512,6 +518,18 @@ def render_status(
     else:
         ac_s = "○ Off"
     lines.extend(b.row_wrap("Auto-Compact", ac_s))
+    early_cfg_t = _safe_int(cfg.get("auto_shake_tokens"), 0)
+    early_t = early_cfg_t if early_cfg_t > 0 else (200_000 if ac_info["context_window"] >= 500_000 else 100_000)
+    if cfg.get("auto_shake_proactive", True):
+        if ac_info["enabled"] and ac_info["trigger_tokens"] > 0 and early_t >= ac_info["trigger_tokens"]:
+            es_s = f"○ Preempted ({_fmt_tok(early_t)} ≥ auto-compact {_fmt_tok(ac_info['trigger_tokens'])})"
+        elif auto_rel and rel_be.get("in_place"):
+            es_s = f"● On · {_fmt_tok(early_t)} tok (lossless · 0 turns dropped)"
+        else:
+            es_s = f"○ Standby ({_fmt_tok(early_t)} tok · needs auto_reload + hc/tmux/kitty/wezterm)"
+    else:
+        es_s = "○ Off"
+    lines.extend(b.row_wrap("Early Auto-Shake", es_s))
     if cfg.get("replace_manual_compact", True):
         rep_s = (
             "● On (manual /compact → Sunbeam)"
@@ -521,7 +539,7 @@ def render_status(
     else:
         rep_s = "○ Off"
     lines.extend(b.row_wrap("Replace /compact", rep_s))
-    lines.extend(b.row_wrap("MCP + Scout", "● 5 spotlight tools + sunbeam-scout subagent"))
+    lines.extend(b.row_wrap("MCP + Scout", "● 6 spotlight tools (incl. sunbeam_find) + sunbeam-scout"))
 
     rows = _load_local_stats()
     lines.append(b.mid("Your Session Savings"))
@@ -641,6 +659,10 @@ def render_config_show(
         *b.row_wrap("Tools", _tag("tools", ", ".join(cfg["tools"]) or "none")),
         *b.row_wrap("Budget", _tag("budget", f"{_fmt_pct(cfg['budget'])} kept  ({_bar(1.0 - cfg['budget'], 10)} saved)")),
         b.row("Min Lines", _tag("min_lines", f"{cfg['min_lines']} lines")),
+        b.row(
+            "Stateful Shaping",
+            _tag("stateful_shaping", "● On (dedup, re-ask, spills)" if cfg.get("stateful_shaping", True) else "○ Off"),
+        ),
         *b.row_wrap("Min Context", _tag("min_context_tokens", f"{_fmt_tok(cfg['min_context_tokens'])} tok (0 = always)")),
         *b.row_wrap(
             "High Context",
@@ -675,6 +697,29 @@ def render_config_show(
             _tag_any(
                 ("auto_compact_proactive", "auto_compact_below_pct", "auto_compact_window_tokens", "auto_compact_tokens"),
                 ac_cfg_str,
+            ),
+        ),
+        *b.row_wrap(
+            "Early Auto-Shake",
+            _tag_any(
+                ("auto_shake_proactive", "auto_shake_tokens"),
+                (
+                    (
+                        f"○ Preempted · {_fmt_tok(_safe_int(cfg.get('auto_shake_tokens'), 0) or (200_000 if ac_info['context_window'] >= 500_000 else 100_000))} tok"
+                        if (
+                            ac_info["enabled"]
+                            and ac_info["trigger_tokens"] > 0
+                            and (_safe_int(cfg.get("auto_shake_tokens"), 0) or (200_000 if ac_info["context_window"] >= 500_000 else 100_000)) >= ac_info["trigger_tokens"]
+                        )
+                        else (
+                            f"● On · {_fmt_tok(_safe_int(cfg.get('auto_shake_tokens'), 0) or (200_000 if ac_info['context_window'] >= 500_000 else 100_000))} tok"
+                            if (auto_rel and rel_be.get("in_place"))
+                            else f"○ Standby · {_fmt_tok(_safe_int(cfg.get('auto_shake_tokens'), 0) or (200_000 if ac_info['context_window'] >= 500_000 else 100_000))} tok (needs hc/tmux/kitty/wezterm)"
+                        )
+                    )
+                    if cfg.get("auto_shake_proactive", True)
+                    else "○ Off"
+                ),
             ),
         ),
         b.row("Timeout", _tag("timeout_ms", f"{cfg['timeout_ms']} ms (fail-open)")),
@@ -1066,8 +1111,10 @@ def render_shake(
     lines = [b.top("Sunbeam Transcript Shake", mode.upper(), badge_color="amber")]
     lines.extend(b.row_wrap("Source Session", str(res.get("session_id") or "")))
     if mode == "estimate":
+        sup_n = _safe_int(res.get("superseded_blocks"), 0)
+        sup_s = f" ({sup_n} superseded reads · 0ms)" if sup_n > 0 else ""
         lines.append(b.row("Active Context", f"~{_fmt_tok(_safe_int(res.get('active_tokens'), 0))} tokens"))
-        lines.append(b.row("Eligible Blocks", f"{res.get('eligible_blocks')} historical tool outputs"))
+        lines.extend(b.row_wrap("Eligible Blocks", f"{res.get('eligible_blocks')} historical tool outputs{sup_s}"))
         lines.extend(b.row_wrap("Est. Reclaimable", f"~{_fmt_tok(_safe_int(res.get('est_tokens_savable'), 0))} tokens (keep {res.get('keep_recent_turns')} turns)", val_color="green"))
         lines.append(b.mid("Next Step"))
         lines.extend(b.line_wrap("Run `/sunbeam:shake` to create a lean resumable fork.", color="cyan"))
@@ -1081,7 +1128,9 @@ def render_shake(
         lines.extend(b.row_wrap("Result", str(res.get("message") or "Already lean.")))
     else:
         saved_t = _safe_int(res.get("est_tokens_saved"), 0)
-        lines.append(b.row("Folded Blocks", f"{res.get('folded_blocks')} historical tool outputs"))
+        sup_n = _safe_int(res.get("superseded_blocks"), 0)
+        sup_s = f" ({sup_n} superseded reads)" if sup_n > 0 else ""
+        lines.extend(b.row_wrap("Folded Blocks", f"{res.get('folded_blocks')} historical tool outputs{sup_s}"))
         lines.extend(b.row_wrap("Est. Reclaimed", f"~{_fmt_tok(saved_t)} tokens ({res.get('elapsed_ms')} ms)", val_color="green"))
         if mode == "fork":
             new_sid = str(res.get("new_session_id") or "")
@@ -1183,6 +1232,13 @@ def render_compact(
         *b.row_wrap("Context Cut", f"~{_fmt_tok(pre_t)} → ~{_fmt_tok(post_t)} tok (-{pct:.0f}% · ~{_fmt_tok(saved_t)} saved)", val_color="green"),
         *b.row_wrap("Preserved", preserved_s),
     ]
+    if res.get("ranking_mode") == "dual_probe_spotlight":
+        tv = _safe_int(res.get("turns_verbatim"), 0)
+        tf = _safe_int(res.get("turns_folded"), 0)
+        to = _safe_int(res.get("turns_omitted"), 0)
+        sr = _safe_int(res.get("superseded_reads"), 0)
+        sr_s = f" · {sr} stale reads dropped" if sr > 0 else ""
+        lines.extend(b.row_wrap("Dual-Probe Rank", f"{tv} verbatim · {tf} folded · {to} omitted{sr_s}"))
     if rel.get("scheduled"):
         lines.append(b.mid("Instant Reload (Original Untouched)"))
         lines.extend(b.line_wrap(f"Switching now via {rel['label']}...", color="green"))

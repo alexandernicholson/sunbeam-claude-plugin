@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
-VERSION = "0.5.1"
+VERSION = "0.8.0"
 USER_AGENT = f"sunbeam-claude-plugin/{VERSION}"
 
 CONFIG_DIR = Path.home() / ".config" / "sunbeam-claude-plugin"
@@ -41,6 +41,8 @@ PRESETS: dict[str, dict[str, Any]] = {
         "compact_max_chars": 256000,
         "compact_keep_recent_turns": 3,
         "shake_on_exit": True,
+        "auto_shake_proactive": True,
+        "auto_compact_proactive": True,
         "shake_min_context_tokens": 80000,
         "shake_budget": 0.22,
         "shake_min_lines": 60,
@@ -63,6 +65,8 @@ PRESETS: dict[str, dict[str, Any]] = {
         "compact_max_chars": 128000,
         "compact_keep_recent_turns": 2,
         "shake_on_exit": True,
+        "auto_shake_proactive": True,
+        "auto_compact_proactive": True,
         "shake_min_context_tokens": 48000,
         "shake_budget": 0.14,
         "shake_min_lines": 40,
@@ -85,6 +89,8 @@ PRESETS: dict[str, dict[str, Any]] = {
         "compact_max_chars": 256000,
         "compact_keep_recent_turns": 4,
         "shake_on_exit": False,
+        "auto_shake_proactive": False,
+        "auto_compact_proactive": True,
         "shake_min_context_tokens": 120000,
         "shake_budget": 0.28,
         "shake_min_lines": 80,
@@ -107,6 +113,8 @@ PRESETS: dict[str, dict[str, Any]] = {
         "compact_max_chars": 256000,
         "compact_keep_recent_turns": 3,
         "shake_on_exit": False,
+        "auto_shake_proactive": False,
+        "auto_compact_proactive": False,
         "shake_min_context_tokens": 80000,
         "shake_budget": 0.22,
         "shake_min_lines": 60,
@@ -125,6 +133,9 @@ DEFAULTS: dict[str, Any] = {
     "timeout_ms": 12000,
     "auto_reload": True,
     "replace_manual_compact": True,
+    "stateful_shaping": True,
+    "auto_shake_proactive": True,
+    "auto_shake_tokens": 0,
     "auto_compact_proactive": True,
     "auto_compact_below_pct": 20,
     "auto_compact_window_tokens": 0,
@@ -191,6 +202,15 @@ KEY_ALIASES: dict[str, str] = {
     "replace-manual-compact": "replace_manual_compact",
     "replace_manual_compact": "replace_manual_compact",
     "replace-compact": "replace_manual_compact",
+    "stateful-shaping": "stateful_shaping",
+    "stateful_shaping": "stateful_shaping",
+    "shaping": "stateful_shaping",
+    "auto-shake-proactive": "auto_shake_proactive",
+    "auto_shake_proactive": "auto_shake_proactive",
+    "early-shake": "auto_shake_proactive",
+    "auto-shake-tokens": "auto_shake_tokens",
+    "auto_shake_tokens": "auto_shake_tokens",
+    "early-shake-tokens": "auto_shake_tokens",
     "auto-compact": "auto_compact_proactive",
     "auto-compact-proactive": "auto_compact_proactive",
     "auto_compact_proactive": "auto_compact_proactive",
@@ -240,6 +260,9 @@ ENV_MAP: list[tuple[str, str]] = [
     ("SUNBEAM_TIMEOUT_MS", "timeout_ms"),
     ("SUNBEAM_AUTO_RELOAD", "auto_reload"),
     ("SUNBEAM_REPLACE_MANUAL_COMPACT", "replace_manual_compact"),
+    ("SUNBEAM_STATEFUL_SHAPING", "stateful_shaping"),
+    ("SUNBEAM_AUTO_SHAKE_PROACTIVE", "auto_shake_proactive"),
+    ("SUNBEAM_AUTO_SHAKE_TOKENS", "auto_shake_tokens"),
     ("SUNBEAM_AUTO_COMPACT_PROACTIVE", "auto_compact_proactive"),
     ("SUNBEAM_AUTO_COMPACT_BELOW_PCT", "auto_compact_below_pct"),
     ("SUNBEAM_AUTO_COMPACT_WINDOW_TOKENS", "auto_compact_window_tokens"),
@@ -404,6 +427,8 @@ def coerce_value(key: str, raw: Any) -> Any:
         "shake_on_exit",
         "auto_reload",
         "replace_manual_compact",
+        "stateful_shaping",
+        "auto_shake_proactive",
         "auto_compact_proactive",
         "copy_resume_cmd",
         "debug",
@@ -457,6 +482,7 @@ def coerce_value(key: str, raw: Any) -> Any:
         "min_context_tokens",
         "high_context_tokens",
         "shake_min_context_tokens",
+        "auto_shake_tokens",
         "auto_compact_window_tokens",
         "auto_compact_tokens",
     ):
@@ -471,7 +497,7 @@ def coerce_value(key: str, raw: Any) -> Any:
             v = int(_finite_float(s, key))
         if v < 0 or v > 4_000_000:
             raise ValueError(f"{key} must be between 0 and 4000000")
-        if key in ("auto_compact_window_tokens", "auto_compact_tokens") and 0 < v < 32_000:
+        if key in ("auto_shake_tokens", "auto_compact_window_tokens", "auto_compact_tokens") and 0 < v < 32_000:
             raise ValueError(f"{key} must be 0 (auto) or between 32000 and 4000000")
         return v
     if key == "compact_max_chars":

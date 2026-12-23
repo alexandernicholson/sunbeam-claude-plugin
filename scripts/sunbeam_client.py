@@ -49,11 +49,22 @@ STATS_KEEP_LINES = 2000
 ALREADY_FOLDED_PREFIXES = (
     "[Sunbeam · ",
     "[Sunbeam Spotlight · ",
+    "[Sunbeam Find · ",
     "[Sunbeam Repo Search · ",
     "[Sunbeam Log · ",
     "[Sunbeam Compaction Anchor",
     "[Sunbeam Instant Compact",
 )
+
+
+def split_lines_lf(text: str) -> list[str]:
+    """Splits text strictly on LF / CRLF (never bare `\\r` progress bars or `\\f`/`\\u2028`)."""
+    if not text:
+        return []
+    lines = text.replace("\r\n", "\n").split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return lines
 
 _FILE_VIEW_CMDS = frozenset({"cat", "nl", "bat", "batcat", "head", "tail", "less", "more"})
 _SHELL_META_RE = re.compile(r"[|;&><`]|(?:\$\()")

@@ -30,6 +30,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import time
@@ -63,10 +64,29 @@ from sunbeam_client import (  # noqa: E402
     sanitize_url_for_query,
     save_cwd_session,
     session_hash,
+    split_lines_lf,
     tail_lines,
     write_secure,
 )
 from sunbeam_config import load_effective_config  # noqa: E402
+from sunbeam_shape import (  # noqa: E402
+    cap_long_lines,
+    check_and_consume_read_reask,
+    clear_shape_state,
+    collapse_already_seen,
+    compact_json_dump,
+    compute_test_run_pin_mask,
+    is_content_reask,
+    is_test_or_lint_run,
+    keep_mask_from_fold_response,
+    load_shape_state,
+    prune_expired_spills,
+    render_masked_lines,
+    restore_structural_headers,
+    save_spill_artifact,
+    unlink_spill_artifact,
+    update_shape_state,
+)
 
 MAX_TRANSCRIPT_TAIL_BYTES = 4 * 1024 * 1024
 MAX_USAGE_TAIL_BYTES = 256 * 1024
@@ -417,15 +437,155 @@ def _fold_single_stream(
     pressure_mode: bool,
     session_id: str,
     allow_empty_abstention: bool = True,
+    *,
+    command: str = "",
+    file_path: str = "",
+    start_line: int = 1,
+    cwd: str = "",
 ) -> tuple[str, int] | None:
-    """Folds one text stream if >= `min_lines` and folding strictly shrinks it. Returns `(folded_text, n_kept)`."""
+    """
+    Stateful, domain-aware shaping pipeline for one tool-result stream:
+      1. Auto-expand on re-ask (overlapping folded Read range or >=45% previously hidden lines).
+      2. Zero-latency local shapers for short/minified outputs (JSON dumps, >400-char line blobs,
+         repeated already-seen runs) with verbatim spillback artifacts.
+      3. Sunbeam `/v1/fold` neural attention scoring fused with test/lint failure pinning,
+         structural header restoration (`diff --git`/`@@`, Markdown `#`, grep headers),
+         already-seen collapsing, 400-char line capping, and spillback pointers.
+    """
     if is_already_folded(raw_text):
         return None
-    lines = raw_text.splitlines()
+    lines = split_lines_lf(raw_text)
     n_lines = len(lines)
-    if n_lines < min_lines:
+    if n_lines == 0:
         return None
 
+    shape_enabled = bool(cfg.get("stateful_shaping", True))
+    is_non_file = tool_name != "Read"
+    is_test = shape_enabled and tool_name == "Bash" and is_test_or_lint_run(command, raw_text)
+    shape_st = load_shape_state(session_id) if (shape_enabled and session_id) else {"seen": [], "hidden": [], "folded_ranges": {}}
+    seen_set = set(shape_st.get("seen") or [])
+
+    # 1) Auto-expand on re-ask so Claude NEVER fights the compressor!
+    if shape_enabled and session_id:
+        if tool_name == "Read" and file_path:
+            if check_and_consume_read_reask(session_id, file_path, start_line, start_line + n_lines - 1, cwd=cwd):
+                _debug(cfg, f"auto-expand re-asked Read range on {file_path}")
+                update_shape_state(session_id, shown_lines=lines, hidden_lines=[], cwd=cwd)
+                return None
+        elif is_non_file and not is_test and is_content_reask(shape_st, lines):
+            _debug(cfg, f"auto-expand re-asked {tool_name} output matching previously hidden lines")
+            update_shape_state(session_id, shown_lines=lines, hidden_lines=[], cwd=cwd)
+            return None
+
+    # 2) Zero-latency local shaping for short/minified outputs (e.g. 1-line 40KB JSON/JS or repeated output)
+    if n_lines < min_lines:
+        if shape_enabled:
+            has_long_blob = len(raw_text) >= 4000 and any(len(ln) > 400 for ln in lines)
+            if is_non_file and len(raw_text) >= 8000 and raw_text.lstrip()[:1] in "[{":
+                spill_p = save_spill_artifact(session_id, tool_name, raw_text) if session_id else ""
+                j_out = compact_json_dump(raw_text, spill_path=spill_p)
+                if j_out is not None and len(j_out) < len(raw_text):
+                    banner = f"[Sunbeam · {tool_name} · JSON dump compacted (-{100.0 * (1.0 - len(j_out) / len(raw_text)):.0f}%)"
+                    if spill_p:
+                        banner += f" · Read({spill_p}) for full JSON"
+                    banner += "]"
+                    shaped_j = f"{banner}\n{j_out}"
+                    if len(shaped_j) < len(raw_text):
+                        j_lines = split_lines_lf(j_out)
+                        update_shape_state(session_id, shown_lines=j_lines, hidden_lines=lines, cwd=cwd)
+                        _record_stat({
+                            "ts": round(time.time(), 1),
+                            "event": "post_tool",
+                            "tool": tool_name,
+                            "n_lines": n_lines,
+                            "n_kept": len(j_lines),
+                            "compression_pct": round(100.0 * (1.0 - len(shaped_j) / len(raw_text)), 1),
+                            "est_tokens_saved": max(0, (len(raw_text) - len(shaped_j)) // 4),
+                            "pressure_mode": pressure_mode,
+                            "tier": "json_dump",
+                            "effort": "local",
+                            "latency_ms": 1.0,
+                            "tokens_in": 0,
+                            "cached_tokens": 0,
+                        })
+                        return shaped_j, len(split_lines_lf(shaped_j))
+                unlink_spill_artifact(spill_p)
+            if has_long_blob:
+                spill_p = save_spill_artifact(session_id, tool_name, raw_text) if (is_non_file and session_id) else ""
+                capped, n_cap = cap_long_lines(raw_text, max_line_chars=400, spill_path=spill_p, raw_offsets=True)
+                if n_cap > 0 and len(capped) < int(len(raw_text) * 0.85):
+                    banner = f"[Sunbeam · {tool_name} · capped {n_cap} long line(s)"
+                    if spill_p:
+                        banner += f" · Read({spill_p}) for full text"
+                    banner += "]"
+                    out_c = f"{banner}\n{capped}"
+                    if len(out_c) < len(raw_text):
+                        f_range = (start_line, start_line + n_lines - 1) if (tool_name == "Read" and file_path) else None
+                        update_shape_state(
+                            session_id,
+                            shown_lines=split_lines_lf(capped),
+                            hidden_lines=[ln for ln in lines if len(ln) > 400],
+                            folded_file_path=file_path if f_range else "",
+                            folded_range=f_range,
+                            cwd=cwd,
+                        )
+                        _record_stat({
+                            "ts": round(time.time(), 1),
+                            "event": "post_tool",
+                            "tool": tool_name,
+                            "n_lines": n_lines,
+                            "n_kept": n_lines,
+                            "compression_pct": round(100.0 * (1.0 - len(out_c) / len(raw_text)), 1),
+                            "est_tokens_saved": max(0, (len(raw_text) - len(out_c)) // 4),
+                            "pressure_mode": pressure_mode,
+                            "tier": "line_cap",
+                            "effort": "local",
+                            "latency_ms": 1.0,
+                            "tokens_in": 0,
+                            "cached_tokens": 0,
+                        })
+                        return out_c, len(split_lines_lf(out_c))
+                unlink_spill_artifact(spill_p)
+            # Only dedup short non-file tool outputs (short Read re-reads are intentional post-edit checks)
+            if is_non_file and seen_set and n_lines >= 12:
+                dedup_lines, n_col, col_lines = collapse_already_seen(lines, seen_set, min_run=6)
+                if n_col >= 12:
+                    dedup_text = "\n".join(dedup_lines)
+                    if len(dedup_text) < int(len(raw_text) * 0.72):
+                        spill_p = save_spill_artifact(session_id, tool_name, raw_text) if session_id else ""
+                        sp_hint = f" · Read({spill_p}) for full text" if spill_p else ""
+                        banner = f"[Sunbeam · {tool_name} · collapsed {n_col}/{n_lines} repeated lines already shown earlier{sp_hint}]"
+                        out_d = f"{banner}\n{dedup_text}"
+                        if len(out_d) < len(raw_text):
+                            update_shape_state(
+                                session_id,
+                                shown_lines=dedup_lines,
+                                hidden_lines=col_lines,
+                                cwd=cwd,
+                                exclude_pass_noise_from_hidden=is_test,
+                            )
+                            _record_stat({
+                                "ts": round(time.time(), 1),
+                                "event": "post_tool",
+                                "tool": tool_name,
+                                "n_lines": n_lines,
+                                "n_kept": max(0, n_lines - n_col),
+                                "compression_pct": round(100.0 * (1.0 - len(out_d) / len(raw_text)), 1),
+                                "est_tokens_saved": max(0, (len(raw_text) - len(out_d)) // 4),
+                                "pressure_mode": pressure_mode,
+                                "tier": "dedup",
+                                "effort": "local",
+                                "latency_ms": 1.0,
+                                "tokens_in": 0,
+                                "cached_tokens": 0,
+                            })
+                            return out_d, len(split_lines_lf(out_d))
+                        unlink_spill_artifact(spill_p)
+            if session_id:
+                update_shape_state(session_id, shown_lines=lines, hidden_lines=[], cwd=cwd)
+        return None
+
+    # 3) Full Sunbeam `/v1/fold` scoring + domain shapers + spillback
     effort = str(cfg["effort"])
     timeout_s = max(1.0, float(cfg["timeout_ms"]) / 1000.0)
     try:
@@ -453,22 +613,78 @@ def _fold_single_stream(
     tier = str(res.get("abstention_tier") or "hit")
     lat_ms = max(0.0, float(res.get("latency_ms") or 0.0))
     pressure_tag = " · adaptive" if pressure_mode else ""
+    spill_path = save_spill_artifact(session_id, tool_name, raw_text) if (shape_enabled and is_non_file and session_id) else ""
 
-    if (tier == "no_hits" or n_kept == 0) and not allow_empty_abstention:
+    shown_lines: list[str] = []
+    hidden_lines: list[str] = []
+    used_mask = False
+
+    if (tier == "no_hits" or n_kept == 0) and not allow_empty_abstention and not is_test:
         folded, n_kept = _render_low_conf_preview(lines, res, budget)
         tier = "preview"
+    elif shape_enabled and (tier != "no_hits" or is_test):
+        if is_test and (tier == "no_hits" or n_kept == 0):
+            k_mask: list[bool] | None = [False] * n_lines
+        else:
+            k_mask = keep_mask_from_fold_response(lines, res, budget)
+            if k_mask is None and is_test:
+                k_mask = [False] * n_lines
+        if k_mask is not None:
+            if is_test:
+                pin_mask = compute_test_run_pin_mask(lines)
+                k_mask = [a or b for a, b in zip(k_mask, pin_mask)]
+                tier = "test_shaped"
+            k_mask = restore_structural_headers(lines, k_mask, file_path=file_path, tool_name=tool_name)
+            folded, shown_lines, hidden_lines = render_masked_lines(
+                lines,
+                k_mask,
+                spill_path=spill_path,
+                start_line=start_line,
+                include_line_numbers=(tool_name == "Read"),
+                max_line_chars=400,
+            )
+            n_kept = len(shown_lines)
+            used_mask = True
+
+    if shape_enabled and folded and tier not in ("no_hits", "preview"):
+        # Collapse any contiguous repeated lines already in context; only run post-fold line cap when not already masked
+        f_lines = split_lines_lf(folded)
+        if seen_set:
+            f_lines, n_col_post, col_post = collapse_already_seen(f_lines, seen_set, min_run=5)
+            if n_col_post > 0:
+                n_kept = max(0, n_kept - n_col_post)
+                hidden_lines.extend(col_post)
+        if used_mask:
+            folded = "\n".join(f_lines)
+        else:
+            folded, _ = cap_long_lines("\n".join(f_lines), max_line_chars=400, spill_path=spill_path, raw_offsets=False)
+            shown_lines = f_lines
+            shown_set = set(shown_lines)
+            hidden_lines = [ln for ln in lines if ln not in shown_set]
+    elif shape_enabled and folded and tier == "preview":
+        folded, _ = cap_long_lines(folded, max_line_chars=400, spill_path=spill_path, raw_offsets=False)
+        shown_lines = split_lines_lf(folded)
+        shown_set = set(shown_lines)
+        hidden_lines = [ln for ln in lines if ln not in shown_set]
 
     comp_pct = max(0.0, round(100.0 * (1.0 - (min(n_kept, n_lines) / max(n_lines, 1))), 1))
 
     if tier == "no_hits":
-        hint = (
-            "Re-run Read with offset/limit if you need raw lines."
-            if tool_name == "Read"
-            else "Narrow the command/pattern if you need specific lines."
-        )
+        if spill_path:
+            hint = f"Read({spill_path}) if you need raw lines."
+        elif tool_name == "Read":
+            hint = "Re-run Read with offset/limit if you need raw lines."
+        else:
+            hint = "Narrow the command/pattern if you need specific lines."
         folded_text = f"[Sunbeam · {tool_name} · 0/{n_lines} relevant lines · {effort} · {lat_ms:.0f}ms · {hint}]"
+        hidden_lines = list(lines)
     else:
-        zoom_hint = " · Read(offset,limit) to zoom" if (tool_name == "Read" or not allow_empty_abstention) else ""
+        if spill_path:
+            zoom_hint = f" · Read({spill_path}, offset, limit) to inspect hidden lines"
+        elif tool_name == "Read" or not allow_empty_abstention:
+            zoom_hint = " · Read(offset,limit) to zoom"
+        else:
+            zoom_hint = ""
         tier_tag = f" · {tier}" if tier != "hit" else ""
         banner = (
             f"[Sunbeam · {tool_name} · {n_kept}/{n_lines} lines (-{comp_pct:.1f}%)"
@@ -478,7 +694,22 @@ def _fold_single_stream(
 
     if len(folded_text) >= len(raw_text):
         _debug(cfg, f"skip non-shrinking fold ({len(folded_text)} >= {len(raw_text)} chars)")
+        unlink_spill_artifact(spill_path)
+        if shape_enabled and session_id:
+            update_shape_state(session_id, shown_lines=lines, hidden_lines=[], cwd=cwd)
         return None
+
+    if shape_enabled and session_id:
+        f_range = (start_line, start_line + n_lines - 1) if (tool_name == "Read" and file_path) else None
+        update_shape_state(
+            session_id,
+            shown_lines=shown_lines,
+            hidden_lines=hidden_lines,
+            folded_file_path=file_path if f_range else "",
+            folded_range=f_range,
+            cwd=cwd,
+            exclude_pass_noise_from_hidden=is_test,
+        )
 
     est_tokens_saved = max(0, int((len(raw_text) - len(folded_text)) / 4))
     _record_stat({
@@ -496,7 +727,7 @@ def _fold_single_stream(
         "tokens_in": int(res.get("tokens_in") or 0),
         "cached_tokens": int(res.get("cached_tokens") or 0),
     })
-    return folded_text, len(folded_text.splitlines())
+    return folded_text, len(split_lines_lf(folded_text))
 
 
 def _is_tool_enabled(tool_name: str, allowed_tools: list[str]) -> bool:
@@ -730,10 +961,16 @@ def handle_post_tool(event: dict[str, Any]) -> dict[str, Any] | None:
     )
     allow_empty_abstention = not is_file_view
 
+    bash_cmd = str(tool_input.get("command") or "") if tool_name == "Bash" else ""
+    read_fp = str(tool_input.get("file_path") or "") if tool_name == "Read" else ""
+    read_start = int(tool_input["offset"]) if (tool_name == "Read" and isinstance(tool_input.get("offset"), int) and not isinstance(tool_input.get("offset"), bool) and tool_input["offset"] > 0) else 1
+    ev_cwd = str(event.get("cwd") or "")
+
     if isinstance(tool_response, str):
         r = _fold_single_stream(
             cfg, tool_name, tool_response, query, budget, min_lines, pressure_mode, session_id,
             allow_empty_abstention=allow_empty_abstention,
+            command=bash_cmd, file_path=read_fp, start_line=read_start, cwd=ev_cwd,
         )
         if r is None:
             return None
@@ -760,6 +997,7 @@ def handle_post_tool(event: dict[str, Any]) -> dict[str, Any] | None:
                 r = _fold_single_stream(
                     cfg, tool_name, val, query, budget, min_lines, pressure_mode, session_id,
                     allow_empty_abstention=(True if field == "stderr" else allow_empty_abstention),
+                    command=bash_cmd, cwd=ev_cwd,
                 )
                 if r is not None:
                     updated[field] = r[0]
@@ -768,6 +1006,7 @@ def handle_post_tool(event: dict[str, Any]) -> dict[str, Any] | None:
             r = _fold_single_stream(
                 cfg, tool_name, updated["content"], query, budget, min_lines, pressure_mode, session_id,
                 allow_empty_abstention=allow_empty_abstention,
+                command=bash_cmd, cwd=ev_cwd,
             )
             if r is not None:
                 updated["content"] = r[0]
@@ -779,9 +1018,14 @@ def handle_post_tool(event: dict[str, Any]) -> dict[str, Any] | None:
             return None
         file_obj = updated.get("file")
         if isinstance(file_obj, dict) and isinstance(file_obj.get("content"), str):
+            raw_sl = file_obj.get("startLine")
+            f_start = int(raw_sl) if (isinstance(raw_sl, int) and not isinstance(raw_sl, bool) and raw_sl > 0) else read_start
             r = _fold_single_stream(
                 cfg, tool_name, file_obj["content"], query, budget, min_lines, pressure_mode, session_id,
                 allow_empty_abstention=False,
+                file_path=str(file_obj.get("filePath") or read_fp),
+                start_line=f_start,
+                cwd=ev_cwd,
             )
             if r is not None:
                 fcopy = dict(file_obj)
@@ -794,6 +1038,9 @@ def handle_post_tool(event: dict[str, Any]) -> dict[str, Any] | None:
             r = _fold_single_stream(
                 cfg, tool_name, updated["content"], query, budget, min_lines, pressure_mode, session_id,
                 allow_empty_abstention=False,
+                file_path=read_fp,
+                start_line=read_start,
+                cwd=ev_cwd,
             )
             if r is not None:
                 updated["content"] = r[0]
@@ -1006,20 +1253,60 @@ def handle_pre_compact(event: dict[str, Any]) -> int:
     return 0
 
 
+def _try_acquire_cooldown(lock_name: str, cd_path: Path, cooldown_s: float, payload: dict[str, Any]) -> bool:
+    """Fail-closed flock-protected cooldown check+stamp with fstat regular-file & owner verification."""
+    if not ensure_secure_dir(LOCK_DIR):
+        return False
+    lock_fd = -1
+    try:
+        lock_p = LOCK_DIR / f"{lock_name}.lock"
+        lock_fd = os.open(str(lock_p), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        st = os.fstat(lock_fd)
+        if not stat.S_ISREG(st.st_mode) or (hasattr(os, "getuid") and st.st_uid != os.getuid()):
+            os.close(lock_fd)
+            return False
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        if lock_fd >= 0:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+        return False
+    try:
+        if _read_secure(cd_path, max_age_s=cooldown_s):
+            return False
+        _write_secure(cd_path, json.dumps({"ts": time.time(), **payload}))
+        return True
+    finally:
+        if lock_fd >= 0:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                os.close(lock_fd)
+            except OSError:
+                pass
+
+
 def handle_stop(event: dict[str, Any]) -> dict[str, Any] | None:
     """
-    Proactive Sunbeam compaction at a clean turn boundary (`Stop` hook):
-      - Fires ONLY when context reaches `auto_compact_below_pct`% below Claude Code's autocompact
-        window (default: 20% below, user-configurable anytime) AND a zero-restart Tier-1 in-place
-        backend (`hc`/`tmux`/`kitty`/`wezterm`) is active.
-      - Fast path (<5ms) when below threshold, disabled, or no in-place backend.
-      - Protected by `stop_hook_active`, a 180s per-session cooldown (flock-protected + seeded on
-        the new fork), and a >=12% / >=15k message-token minimum savings guard.
+    Two-Stage Proactive Sunbeam Hygiene at clean turn boundaries (`Stop` hook):
+      - Stage 0 (Early Lossless Auto-Shake, `auto_shake_proactive`):
+        At `200k` tok on 1M windows / `100k` tok on 200k windows (or `auto_shake_tokens`), runs
+        a <15ms local estimate (including deterministic `supersedeReads`). If `>=25%` AND `>=45k`
+        tokens are reclaimable in bulky tool dumps / dead reads, shakes into a fresh fork and
+        switches in-place (`0` turns dropped, 300s cooldown).
+      - Stage 1+2 (Proactive Auto-Compact, `auto_compact_proactive`):
+        At `auto_compact_below_pct`% below Claude Code's autocompact window (default 20% below),
+        tries lossless Shake first, then Dual-Probe Spotlight Compact (~64k tok / 256k chars on 1M)
+        and switches in-place (180s cooldown).
+      - Fast path (<5ms) when below both thresholds, disabled, or no Tier-1 in-place backend.
     """
     if event.get("stop_hook_active"):
         return None
     cfg, _ = load_effective_config()
-    if not cfg.get("enabled", True) or not cfg.get("auto_compact_proactive", True) or not cfg.get("auto_reload", True):
+    want_shake = bool(cfg.get("auto_shake_proactive", True))
+    want_compact = bool(cfg.get("auto_compact_proactive", True))
+    if not cfg.get("enabled", True) or not cfg.get("auto_reload", True) or not (want_shake or want_compact):
         return None
     tp = str(event.get("transcript_path") or "").strip()
     session_id = str(event.get("session_id") or "").strip()
@@ -1038,40 +1325,81 @@ def handle_stop(event: dict[str, Any]) -> dict[str, Any] | None:
         return None
 
     thresh = compute_auto_compact_threshold(cfg, cwd=cwd, transcript_path=tp, session_id=session_id)
-    trigger_tok = int(thresh.get("trigger_tokens") or 0)
-    if trigger_tok <= 0:
-        return None
+    trigger_tok = int(thresh.get("trigger_tokens") or 0) if want_compact else 0
+    ctx_window = int(thresh.get("context_window") or 200_000)
+    cfg_shake_tok = int(cfg.get("auto_shake_tokens") or 0)
+    early_shake_tok = (cfg_shake_tok if cfg_shake_tok > 0 else (200_000 if ctx_window >= 500_000 else 100_000)) if want_shake else 0
 
     cur_tok = estimate_context_tokens(event)
-    if cur_tok < trigger_tok:
+    hit_compact = trigger_tok > 0 and cur_tok >= trigger_tok
+    hit_early_shake = (not hit_compact) and early_shake_tok > 0 and cur_tok >= early_shake_tok
+
+    if not hit_compact and not hit_early_shake:
+        return None
+
+    if hit_early_shake:
+        sh_cd_path = STATE_DIR / f"autoshake_cd_{session_hash(session_id)}.json"
+        if _read_secure(sh_cd_path, max_age_s=300.0):
+            return None
+        try:
+            from sunbeam_shake import shake_session  # noqa: E402
+
+            tp_path = Path(tp)
+            # Fast <15ms local estimate first so benign checks don't lock out early auto-shake for 5 min
+            est = shake_session(tp_path, mode="estimate")
+            savable = int(est.get("est_tokens_savable") or 0)
+            min_est_floor = 45_000 if ctx_window >= 500_000 else 25_000
+            if savable < max(min_est_floor, int(cur_tok * 0.25)):
+                return None
+            if not _try_acquire_cooldown(
+                f"as_{session_hash(session_id)}",
+                sh_cd_path,
+                300.0,
+                {"cur_tok": cur_tok, "trigger_tok": early_shake_tok},
+            ):
+                return None
+            sh_res = shake_session(tp_path, mode="fork", timeout_total_s=35.0)
+            sh_sid = str(sh_res.get("new_session_id") or "")
+            sh_fp = sh_res.get("fork_path")
+            sh_saved = int(sh_res.get("est_tokens_saved") or 0)
+            min_saved_floor = 35_000 if ctx_window >= 500_000 else 20_000
+            if sh_res.get("ok") and sh_sid and sh_saved >= max(min_saved_floor, int(cur_tok * 0.18)):
+                sup_n = int(sh_res.get("superseded_blocks") or 0)
+                sup_tag = f" ({sup_n} superseded reads)" if sup_n > 0 else ""
+                sh_summary = (
+                    f"Sunbeam Early Auto-Shake: {sh_res.get('folded_blocks')} tool outputs folded{sup_tag} "
+                    f"(-~{sh_saved / 1000.0:.1f}k tok · 0 turns dropped)"
+                )
+                rel = schedule_reload(
+                    sh_sid,
+                    old_session_id=session_id,
+                    summary=sh_summary,
+                    allow_shell_wrapper=False,
+                    copy_fallback=False,
+                )
+                if rel.get("scheduled"):
+                    _write_secure(
+                        STATE_DIR / f"autoshake_cd_{session_hash(sh_sid)}.json",
+                        json.dumps({"ts": time.time(), "cur_tok": max(0, cur_tok - sh_saved), "trigger_tok": early_shake_tok}),
+                    )
+                    return {"systemMessage": f"☀ {sh_summary} · switching via {rel['label']} (/resume {sh_sid})..."}
+            if isinstance(sh_fp, str) and sh_fp:
+                try:
+                    Path(sh_fp).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        except Exception as exc:
+            _debug(cfg, f"early proactive auto-shake fail-open: {request_error(exc)}")
         return None
 
     cd_path = STATE_DIR / f"autocompact_cd_{session_hash(session_id)}.json"
-    cd_lock_fd = -1
-    try:
-        if ensure_secure_dir(LOCK_DIR):
-            cd_lock = LOCK_DIR / f"ac_{session_hash(session_id)}.lock"
-            cd_lock_fd = os.open(str(cd_lock), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
-            fcntl.flock(cd_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        if cd_lock_fd >= 0:
-            try:
-                os.close(cd_lock_fd)
-            except OSError:
-                pass
+    if not _try_acquire_cooldown(
+        f"ac_{session_hash(session_id)}",
+        cd_path,
+        180.0,
+        {"cur_tok": cur_tok, "trigger_tok": trigger_tok},
+    ):
         return None
-
-    try:
-        if _read_secure(cd_path, max_age_s=180.0):
-            return None
-        _write_secure(cd_path, json.dumps({"ts": time.time(), "cur_tok": cur_tok, "trigger_tok": trigger_tok}))
-    finally:
-        if cd_lock_fd >= 0:
-            try:
-                fcntl.flock(cd_lock_fd, fcntl.LOCK_UN)
-                os.close(cd_lock_fd)
-            except OSError:
-                pass
 
     try:
         from sunbeam_shake import compact_session, shake_session  # noqa: E402
@@ -1167,11 +1495,13 @@ def handle_stop(event: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def handle_post_compact(event: dict[str, Any]) -> str | None:
-    """Re-injects the verbatim Sunbeam Compaction Anchor after `/compact` or auto-compact."""
+    """Clears pre-compaction ShapeState/spills and re-injects the verbatim Sunbeam Compaction Anchor."""
+    session_id = str(event.get("session_id") or "")
+    if session_id:
+        clear_shape_state(session_id)
     cfg, _ = load_effective_config()
     if not cfg.get("enabled", True) or not cfg.get("compact_anchor", True):
         return None
-    session_id = str(event.get("session_id") or "")
     if not session_id:
         return None
     p = _compact_anchor_path(session_id)
@@ -1260,6 +1590,8 @@ def handle_session_end(event: dict[str, Any]) -> bool:
                 p.unlink(missing_ok=True)
             except OSError:
                 pass
+        clear_shape_state(session_id)
+    prune_expired_spills()
 
     cfg, _ = load_effective_config()
     if not cfg.get("enabled", True) or not cfg.get("shake_on_exit", True):
