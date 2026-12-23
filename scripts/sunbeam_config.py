@@ -14,12 +14,13 @@ import json
 import math
 import os
 import re
+import stat
 import tempfile
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
-VERSION = "0.2.3"
+VERSION = "0.3.0"
 USER_AGENT = f"sunbeam-claude-plugin/{VERSION}"
 
 CONFIG_DIR = Path.home() / ".config" / "sunbeam-claude-plugin"
@@ -27,21 +28,29 @@ CONFIG_FILE = CONFIG_DIR / "config.json"
 
 PRESETS: dict[str, dict[str, Any]] = {
     "balanced": {
-        "description": "High accuracy, adaptive at 160k tok, anchor ON",
+        "description": "Recall-first: 25% budget, exit-shake >80k, anchor",
         "effort": "high",
-        "budget": 0.22,
+        "budget": 0.25,
         "min_lines": 100,
         "min_context_tokens": 0,
         "high_context_tokens": 160000,
-        "high_context_budget": 0.14,
+        "high_context_budget": 0.16,
         "high_context_min_lines": 60,
         "compact_anchor": True,
-        "compact_budget": 0.12,
-        "compact_max_chars": 14000,
-        "tools": ["Read", "Bash", "Grep"],
+        "compact_budget": 0.18,
+        "compact_max_chars": 18000,
+        "compact_keep_recent_turns": 2,
+        "shake_on_exit": True,
+        "shake_min_context_tokens": 80000,
+        "shake_budget": 0.22,
+        "shake_min_lines": 60,
+        "shake_min_chars": 3000,
+        "shake_keep_recent_turns": 3,
+        "shake_concurrency": 4,
+        "tools": ["Read", "Bash", "Grep", "WebFetch", "MCP"],
     },
     "aggressive": {
-        "description": "Max savings — 15% budget, adaptive at 64k tok",
+        "description": "Max savings: 15% budget, 64k adapt, shake >48k",
         "effort": "high",
         "budget": 0.15,
         "min_lines": 60,
@@ -50,36 +59,60 @@ PRESETS: dict[str, dict[str, Any]] = {
         "high_context_budget": 0.10,
         "high_context_min_lines": 40,
         "compact_anchor": True,
-        "compact_budget": 0.10,
-        "compact_max_chars": 10000,
-        "tools": ["Read", "Bash", "Grep"],
+        "compact_budget": 0.12,
+        "compact_max_chars": 12000,
+        "compact_keep_recent_turns": 1,
+        "shake_on_exit": True,
+        "shake_min_context_tokens": 48000,
+        "shake_budget": 0.14,
+        "shake_min_lines": 40,
+        "shake_min_chars": 2000,
+        "shake_keep_recent_turns": 2,
+        "shake_concurrency": 4,
+        "tools": ["Read", "Bash", "Grep", "WebFetch", "MCP"],
     },
     "light": {
-        "description": "Raw early turns — on at 64k tok, adaptive 160k",
+        "description": "Raw early: on at 64k tok, 30% budget, no shake",
         "effort": "high",
-        "budget": 0.28,
+        "budget": 0.30,
         "min_lines": 140,
         "min_context_tokens": 64000,
         "high_context_tokens": 160000,
-        "high_context_budget": 0.16,
+        "high_context_budget": 0.18,
         "high_context_min_lines": 80,
         "compact_anchor": True,
-        "compact_budget": 0.12,
-        "compact_max_chars": 14000,
-        "tools": ["Read", "Bash", "Grep"],
+        "compact_budget": 0.18,
+        "compact_max_chars": 18000,
+        "compact_keep_recent_turns": 3,
+        "shake_on_exit": False,
+        "shake_min_context_tokens": 120000,
+        "shake_budget": 0.28,
+        "shake_min_lines": 80,
+        "shake_min_chars": 4000,
+        "shake_keep_recent_turns": 4,
+        "shake_concurrency": 4,
+        "tools": ["Read", "Bash", "Grep", "WebFetch", "MCP"],
     },
     "compaction-only": {
-        "description": "Raw tool outputs — Sunbeam on PreCompact anchor only",
+        "description": "Raw tools — Sunbeam on PreCompact anchor only",
         "effort": "high",
-        "budget": 0.22,
+        "budget": 0.25,
         "min_lines": 100,
         "min_context_tokens": 0,
         "high_context_tokens": 0,
-        "high_context_budget": 0.14,
+        "high_context_budget": 0.16,
         "high_context_min_lines": 60,
         "compact_anchor": True,
-        "compact_budget": 0.14,
-        "compact_max_chars": 16000,
+        "compact_budget": 0.18,
+        "compact_max_chars": 18000,
+        "compact_keep_recent_turns": 2,
+        "shake_on_exit": False,
+        "shake_min_context_tokens": 80000,
+        "shake_budget": 0.22,
+        "shake_min_lines": 60,
+        "shake_min_chars": 3000,
+        "shake_keep_recent_turns": 3,
+        "shake_concurrency": 4,
         "tools": [],
     },
 }
@@ -124,6 +157,23 @@ KEY_ALIASES: dict[str, str] = {
     "compact_budget": "compact_budget",
     "compact-max-chars": "compact_max_chars",
     "compact_max_chars": "compact_max_chars",
+    "compact-keep-turns": "compact_keep_recent_turns",
+    "compact_keep_recent_turns": "compact_keep_recent_turns",
+    "shake-on-exit": "shake_on_exit",
+    "shake_on_exit": "shake_on_exit",
+    "auto-shake": "shake_on_exit",
+    "shake-min-context": "shake_min_context_tokens",
+    "shake_min_context_tokens": "shake_min_context_tokens",
+    "shake-budget": "shake_budget",
+    "shake_budget": "shake_budget",
+    "shake-min-lines": "shake_min_lines",
+    "shake_min_lines": "shake_min_lines",
+    "shake-min-chars": "shake_min_chars",
+    "shake_min_chars": "shake_min_chars",
+    "shake-keep-turns": "shake_keep_recent_turns",
+    "shake_keep_recent_turns": "shake_keep_recent_turns",
+    "shake-concurrency": "shake_concurrency",
+    "shake_concurrency": "shake_concurrency",
     "tools": "tools",
     "timeout": "timeout_ms",
     "timeout-ms": "timeout_ms",
@@ -144,6 +194,14 @@ ENV_MAP: list[tuple[str, str]] = [
     ("SUNBEAM_COMPACT_ANCHOR", "compact_anchor"),
     ("SUNBEAM_COMPACT_BUDGET", "compact_budget"),
     ("SUNBEAM_COMPACT_MAX_CHARS", "compact_max_chars"),
+    ("SUNBEAM_COMPACT_KEEP_RECENT_TURNS", "compact_keep_recent_turns"),
+    ("SUNBEAM_SHAKE_ON_EXIT", "shake_on_exit"),
+    ("SUNBEAM_SHAKE_MIN_CONTEXT_TOKENS", "shake_min_context_tokens"),
+    ("SUNBEAM_SHAKE_BUDGET", "shake_budget"),
+    ("SUNBEAM_SHAKE_MIN_LINES", "shake_min_lines"),
+    ("SUNBEAM_SHAKE_MIN_CHARS", "shake_min_chars"),
+    ("SUNBEAM_SHAKE_KEEP_RECENT_TURNS", "shake_keep_recent_turns"),
+    ("SUNBEAM_SHAKE_CONCURRENCY", "shake_concurrency"),
     ("SUNBEAM_TOOLS", "tools"),
     ("SUNBEAM_TIMEOUT_MS", "timeout_ms"),
     ("SUNBEAM_DEBUG", "debug"),
@@ -153,6 +211,26 @@ ENV_MAP: list[tuple[str, str]] = [
 def _config_path() -> Path:
     override = os.environ.get("SUNBEAM_CONFIG_PATH", "").strip()
     return Path(override) if override else CONFIG_FILE
+
+
+def is_loopback_host(hostname: str | None) -> bool:
+    if not hostname:
+        return False
+    h = hostname.strip().lower()
+    if h == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def validate_api_key(api_key: str) -> str:
+    if not api_key:
+        return ""
+    if any(ord(c) <= 32 or ord(c) >= 127 for c in api_key):
+        raise ValueError("Invalid API key. Set SUNBEAM_API_KEY to a valid bearer credential.")
+    return api_key
 
 
 def normalize_base_url(raw: str) -> str:
@@ -172,6 +250,8 @@ def normalize_base_url(raw: str) -> str:
         raise ValueError("URL must not contain credentials. Use SUNBEAM_API_KEY instead.")
     if "?" in v or "#" in v:
         raise ValueError("URL must not contain query parameters or fragments.")
+    if parsed.netloc.startswith("[") and "%" in parsed.netloc:
+        raise ValueError("Invalid Sunbeam URL. IPv6 zone IDs are not permitted.")
     try:
         v.encode("ascii")
         ipaddress.ip_address(hostname)
@@ -189,11 +269,18 @@ def normalize_base_url(raw: str) -> str:
         raise ValueError("Invalid Sunbeam URL. Check the hostname and port.")
     if re.search(r"%(?![0-9A-Fa-f]{2})", parsed.path):
         raise ValueError("Invalid Sunbeam URL. Check percent-encoded path characters.")
+    if any(unquote(seg) in ("..", ".") for seg in parsed.path.split("/") if seg):
+        raise ValueError("Invalid Sunbeam URL. Path must not contain dot segments.")
     path = parsed.path.rstrip("/")
-    for suffix in ("/v1/fold", "/v1/spotlight", "/v1"):
-        if path.endswith(suffix):
-            path = path[: -len(suffix)]
-            break
+    changed = True
+    while changed:
+        changed = False
+        low = path.lower()
+        for suffix in ("/v1/fold", "/v1/spotlight", "/v1"):
+            if low.endswith(suffix):
+                path = path[: -len(suffix)].rstrip("/")
+                changed = True
+                break
     return f"{parsed.scheme}://{parsed.netloc.lower()}{path}".rstrip("/")
 
 
@@ -203,14 +290,9 @@ def request_headers(root: str, api_key: str = "") -> dict[str, str]:
     if not api_key:
         return headers
     parsed = urlsplit(root)
-    try:
-        loopback = ipaddress.ip_address(parsed.hostname or "").is_loopback
-    except ValueError:
-        loopback = parsed.hostname == "localhost"
-    if parsed.scheme != "https" and not loopback:
+    if parsed.scheme != "https" and not is_loopback_host(parsed.hostname):
         raise ValueError("HTTPS is required for API keys except on loopback. Update SUNBEAM_URL.")
-    if any(ord(c) <= 32 or ord(c) >= 127 for c in api_key):
-        raise ValueError("Invalid API key. Set SUNBEAM_API_KEY to a valid bearer credential.")
+    validate_api_key(api_key)
     headers["Authorization"] = f"Bearer {api_key}"
     return headers
 
@@ -223,7 +305,7 @@ def parse_bool(raw: Any) -> bool:
         return True
     if s in ("0", "false", "no", "off", "disable", "disabled"):
         return False
-    raise ValueError(f"Expected boolean (on/off/true/false), got {raw!r}")
+    raise ValueError("Expected boolean (on/off/true/false).")
 
 
 def parse_tools(raw: Any) -> list[str]:
@@ -234,16 +316,22 @@ def parse_tools(raw: Any) -> list[str]:
         if not s or s.lower() in ("none", "off", "-"):
             return []
         if s.lower() in ("all", "*"):
-            return ["Read", "Bash", "Grep"]
+            return ["Read", "Bash", "Grep", "WebFetch", "MCP"]
         items = [p.strip() for p in re.split(r"[,|\s]+", s)]
-    valid = {"read": "Read", "bash": "Bash", "grep": "Grep"}
+    valid = {
+        "read": "Read",
+        "bash": "Bash",
+        "grep": "Grep",
+        "webfetch": "WebFetch",
+        "mcp": "MCP",
+    }
     out: list[str] = []
     for it in items:
         if not it:
             continue
         k = it.lower()
         if k not in valid:
-            raise ValueError(f"Unsupported tool {it!r} (choose from Read, Bash, Grep)")
+            raise ValueError("Unsupported tool name (choose from Read, Bash, Grep, WebFetch, MCP).")
         if valid[k] not in out:
             out.append(valid[k])
     return out
@@ -264,7 +352,7 @@ def coerce_value(key: str, raw: Any) -> Any:
     if key == "api_key":
         s = str(raw).strip()
         return "" if s.lower() in ("none", "clear", "unset") else s
-    if key in ("enabled", "compact_anchor", "debug"):
+    if key in ("enabled", "compact_anchor", "shake_on_exit", "debug"):
         return parse_bool(raw)
     if key == "effort":
         v = str(raw).strip().lower()
@@ -273,19 +361,34 @@ def coerce_value(key: str, raw: Any) -> Any:
         if v not in ("low", "med", "high"):
             raise ValueError("effort must be one of: low, med, high")
         return v
-    if key in ("budget", "high_context_budget", "compact_budget"):
+    if key in ("budget", "high_context_budget", "compact_budget", "shake_budget"):
         v = _finite_float(raw, key)
         if 1.0 < v <= 95.0:
             v = v / 100.0
         if not (0.05 <= v <= 0.95):
             raise ValueError(f"{key} must be between 0.05 and 0.95 (or 5..95%)")
         return round(v, 3)
-    if key in ("min_lines", "high_context_min_lines"):
+    if key in ("min_lines", "high_context_min_lines", "shake_min_lines"):
         v = int(_finite_float(raw, key))
         if v < 20 or v > 100000:
             raise ValueError(f"{key} must be between 20 and 100000")
         return v
-    if key in ("min_context_tokens", "high_context_tokens"):
+    if key == "shake_min_chars":
+        v = int(_finite_float(raw, key))
+        if v < 500 or v > 500000:
+            raise ValueError("shake_min_chars must be between 500 and 500000")
+        return v
+    if key in ("shake_keep_recent_turns", "compact_keep_recent_turns"):
+        v = int(_finite_float(raw, key))
+        if v < 0 or v > 50:
+            raise ValueError(f"{key} must be between 0 and 50")
+        return v
+    if key == "shake_concurrency":
+        v = int(_finite_float(raw, key))
+        if v < 1 or v > 8:
+            raise ValueError("shake_concurrency must be between 1 and 8")
+        return v
+    if key in ("min_context_tokens", "high_context_tokens", "shake_min_context_tokens"):
         if isinstance(raw, bool):
             raise ValueError(f"{key} must be a non-negative integer")
         s = str(raw).strip().lower()
@@ -311,36 +414,82 @@ def coerce_value(key: str, raw: Any) -> Any:
     raise ValueError(f"Unknown setting: {key}")
 
 
+def _read_config_file_secure(p: Path) -> str | None:
+    """Reads config file with `O_NOFOLLOW` + regular-file & owner checks."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(p), flags)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise ValueError("Config file is not a readable regular file.")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("Config file is not a regular file.")
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise ValueError("Config file is not owned by the current user.")
+        if st.st_size > 256 * 1024:
+            raise ValueError("Config file exceeds size limit.")
+        with os.fdopen(fd, "r", encoding="utf-8") as f:
+            fd = -1
+            return f.read()
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def load_saved_config() -> dict[str, Any]:
     p = _config_path()
     cfg = dict(DEFAULTS)
-    if p.is_file():
+    try:
+        raw_text = _read_config_file_secure(p)
+    except ValueError:
+        # Fail closed on unreadable/symlinked config: never route to a fallback host.
+        cfg["url"] = ""
+        cfg["preset"] = detect_preset(cfg)
+        return cfg
+
+    if raw_text is not None:
         try:
-            raw = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                for k, v in raw.items():
-                    if k == "preset":
-                        continue
-                    if k in cfg:
-                        try:
-                            cfg[k] = coerce_value(k, v)
-                        except (ValueError, TypeError):
-                            if k == "url":
-                                # Never send documents or credentials to a fallback host.
-                                cfg[k] = ""
+            raw = json.loads(raw_text)
         except Exception:
-            pass
+            # Corrupt JSON must not silently route documents to default loopback.
+            cfg["url"] = ""
+            cfg["preset"] = detect_preset(cfg)
+            return cfg
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                if k == "preset":
+                    continue
+                if k in cfg:
+                    try:
+                        cfg[k] = coerce_value(k, v)
+                    except (ValueError, TypeError):
+                        if k == "url":
+                            cfg[k] = ""
+        else:
+            cfg["url"] = ""
     cfg["preset"] = detect_preset(cfg)
     return cfg
 
 
 def save_config(cfg: dict[str, Any]) -> Path:
     p = _config_path()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    try:
+    p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    st = os.lstat(p.parent)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise ValueError("Config directory must be a real non-symlink directory.")
+    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+        raise ValueError("Config directory is not owned by the current user.")
+    if (st.st_mode & 0o077) != 0:
         os.chmod(p.parent, 0o700)
-    except OSError:
-        pass
+        st = os.lstat(p.parent)
+        if (st.st_mode & 0o077) != 0:
+            raise ValueError("Could not enforce 0700 permissions on config directory.")
     fd, tmp_name = tempfile.mkstemp(dir=str(p.parent), prefix=".cfg-", suffix=".tmp")
     tmp = Path(tmp_name)
     try:
@@ -368,7 +517,7 @@ def detect_preset(cfg: dict[str, Any]) -> str:
 def apply_preset(name: str) -> dict[str, Any]:
     key = name.strip().lower()
     if key not in PRESETS:
-        raise ValueError(f"Unknown preset {name!r}. Choose from: {', '.join(PRESETS)}")
+        raise ValueError(f"Unknown preset. Choose from: {', '.join(PRESETS)}")
     cfg = load_saved_config()
     for k, v in PRESETS[key].items():
         if k != "description":
@@ -382,7 +531,7 @@ def update_setting(alias: str, raw_val: str) -> tuple[str, Any, dict[str, Any]]:
     k = KEY_ALIASES.get(alias.strip().lower())
     if not k:
         valid_keys = ", ".join(sorted(set(KEY_ALIASES.values())))
-        raise ValueError(f"Unknown setting {alias!r}. Valid keys: {valid_keys}")
+        raise ValueError(f"Unknown setting. Valid keys: {valid_keys}")
     val = coerce_value(k, raw_val)
     cfg = load_saved_config()
     if k == "url" and val != cfg["url"]:

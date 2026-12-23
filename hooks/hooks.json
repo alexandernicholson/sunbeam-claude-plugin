@@ -1,12 +1,12 @@
 {
-  "description": "Sunbeam attention-trained context folding (adaptive PostToolUse + PreCompact/SessionStart evidence anchor)",
+  "description": "Sunbeam attention-trained context folding (adaptive PostToolUse + PreCompact/SessionStart anchor + detached SessionEnd auto-shake)",
   "hooks": {
     "UserPromptSubmit": [
       {
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/sunbeam_hook.py\" prompt",
+            "command": "PYTHONSAFEPATH=1 python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/sunbeam_hook.py\" prompt",
             "timeout": 3
           }
         ]
@@ -14,12 +14,12 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "Bash|Read|Grep",
+        "matcher": "Bash|Read|Grep|WebFetch|mcp__.*",
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/sunbeam_hook.py\" post-tool",
-            "timeout": 15
+            "command": "PYTHONSAFEPATH=1 python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/sunbeam_hook.py\" post-tool",
+            "timeout": 20
           }
         ]
       }
@@ -29,8 +29,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/sunbeam_hook.py\" pre-compact",
-            "timeout": 20
+            "command": "PYTHONSAFEPATH=1 python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/sunbeam_hook.py\" pre-compact",
+            "timeout": 25
           }
         ]
       }
@@ -41,7 +41,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/sunbeam_hook.py\" post-compact",
+            "command": "PYTHONSAFEPATH=1 python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/sunbeam_hook.py\" post-compact",
             "timeout": 3
           }
         ]
@@ -52,7 +52,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/sunbeam_hook.py\" session-end",
+            "command": "PYTHONSAFEPATH=1 python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/sunbeam_hook.py\" session-end",
             "timeout": 3
           }
         ]

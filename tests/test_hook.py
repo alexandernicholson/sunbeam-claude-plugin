@@ -687,6 +687,267 @@ class TestSunbeamPluginV2(unittest.TestCase):
         )
         self.assertIn("Sunbeam Status", p_st.stdout)
         self.assertIn("● ACTIVE", p_st.stdout)
+        self.assertIn("Exit Auto-Shake", p_st.stdout)
+        self.assertIn("MCP + Scout", p_st.stdout)
+
+    def test_webfetch_and_external_mcp_folding_and_self_exclusion(self):
+        sid = "test-v03-tools"
+        sunbeam_hook.handle_prompt({"session_id": sid, "prompt": "Check API pagination docs", "cwd": self.tmp.name})
+        big_doc = "\n".join(f"Section {i}: pagination cursor documentation line {i}" for i in range(150))
+
+        # 1. WebFetch dict folds `result` and updates `bytes`
+        wf = sunbeam_hook.handle_post_tool({
+            "session_id": sid,
+            "tool_name": "WebFetch",
+            "tool_input": {"url": "https://docs.example.org/api", "prompt": "Find cursor pagination"},
+            "tool_response": {"result": big_doc, "bytes": len(big_doc.encode("utf-8")), "code": 200},
+        })
+        self.assertIsNotNone(wf)
+        upd_wf = wf["hookSpecificOutput"]["updatedToolOutput"]
+        self.assertIn("Sunbeam · WebFetch", upd_wf["result"])
+        self.assertEqual(upd_wf["bytes"], len(upd_wf["result"].encode("utf-8")))
+        self.assertIn("https://docs.example.org/api", _MockSunbeamHandler.last_payload["query"])
+
+        # WebFetch uses preview fallback (never wipes to 0/N) on no_hits
+        _MockSunbeamHandler.mode = "no_hits"
+        wf_nh = sunbeam_hook.handle_post_tool({
+            "session_id": sid,
+            "tool_name": "WebFetch",
+            "tool_input": {"url": "https://docs.example.org/api", "prompt": "Find cursor pagination"},
+            "tool_response": {"result": big_doc},
+        })
+        self.assertIsNotNone(wf_nh)
+        self.assertIn("preview", wf_nh["hookSpecificOutput"]["updatedToolOutput"]["result"])
+        _MockSunbeamHandler.mode = "hit"
+
+        # 2. External MCP tool: folds text blocks, keeps image blocks verbatim, scrubs secret keys from query
+        ext = sunbeam_hook.handle_post_tool({
+            "session_id": sid,
+            "tool_name": "mcp__github__get_issue",
+            "tool_input": {"repo": "org/app", "issue": 42, "api_token": "SUPER_SECRET_SHOULD_NOT_APPEAR"},
+            "tool_response": [
+                {"type": "text", "text": big_doc},
+                {"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"},
+            ],
+        })
+        self.assertIsNotNone(ext)
+        blocks = ext["hookSpecificOutput"]["updatedToolOutput"]
+        self.assertIn("Sunbeam · mcp__github__get_issue", blocks[0]["text"])
+        self.assertEqual(blocks[1]["data"], "iVBORw0KGgo=")
+        self.assertNotIn("SUPER_SECRET_SHOULD_NOT_APPEAR", _MockSunbeamHandler.last_payload["query"])
+
+        # 3. Strict self-exclusion: Sunbeam's own MCP tools are NEVER re-folded!
+        for own_tool in (
+            "mcp__sunbeam__sunbeam_focus_file",
+            "mcp__plugin_sunbeam_sunbeam__sunbeam_focus_file",
+            "mcp__plugin_sunbeam_sunbeam__sunbeam_ask_many",
+        ):
+            self.assertIsNone(
+                sunbeam_hook.handle_post_tool({
+                    "session_id": sid,
+                    "tool_name": own_tool,
+                    "tool_input": {"path": "app.py", "query": "main"},
+                    "tool_response": big_doc,
+                })
+            )
+
+    def test_live_turn_context_and_cwd_session_bridge(self):
+        sid = "test-live-turn"
+        transcript = Path(self.tmp.name) / "live.jsonl"
+        transcript.write_text(
+            "\n".join([
+                json.dumps({"type": "user", "message": {"role": "user", "content": "Debug TLS handshake timeout"}}),
+                json.dumps({
+                    "type": "assistant",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "Inspecting retry_backoff in client.py next."}],
+                    },
+                }),
+            ]),
+            encoding="utf-8",
+        )
+        sunbeam_hook.handle_prompt({
+            "session_id": sid,
+            "prompt": "Debug TLS handshake timeout",
+            "cwd": self.tmp.name,
+            "transcript_path": str(transcript),
+        })
+        bridged = sunbeam_hook.sunbeam_client.load_cwd_session(self.tmp.name, state_dir=sunbeam_hook.STATE_DIR)
+        self.assertIsNotNone(bridged)
+        self.assertEqual(bridged["session_id"], sid)
+        self.assertEqual(bridged["transcript_path"], str(transcript))
+
+        big_code = "\n".join(f"def step_{i}(): return {i}" for i in range(150))
+        res = sunbeam_hook.handle_post_tool({
+            "session_id": sid,
+            "cwd": self.tmp.name,
+            "transcript_path": str(transcript),
+            "tool_name": "Read",
+            "tool_input": {"file_path": "/repo/client.py"},
+            "tool_response": {"type": "text", "file": {"filePath": "/repo/client.py", "content": big_code}},
+        })
+        self.assertIsNotNone(res)
+        self.assertIn("Inspecting retry_backoff in client.py next.", _MockSunbeamHandler.last_payload["query"])
+
+    def test_session_end_detached_exit_shake_gating(self):
+        sid = "test-exit-shake"
+        transcript = Path(self.tmp.name) / "big_session.jsonl"
+        transcript.write_text(
+            json.dumps({
+                "type": "assistant",
+                "message": {"role": "assistant", "usage": {"input_tokens": 5000, "cache_read_input_tokens": 90000, "output_tokens": 500}},
+            }) + "\n",
+            encoding="utf-8",
+        )
+        with mock.patch.object(sunbeam_hook, "_spawn_exit_shake_worker", return_value=True) as spawner:
+            # 1. `/clear` must NEVER trigger exit-shake
+            self.assertFalse(sunbeam_hook.handle_session_end({
+                "session_id": sid, "transcript_path": str(transcript), "reason": "clear", "cwd": self.tmp.name,
+            }))
+            spawner.assert_not_called()
+
+            # 2. Below threshold (95.5k < 120k) -> skipped
+            sunbeam_config.update_setting("shake-min-context", "120k")
+            self.assertFalse(sunbeam_hook.handle_session_end({
+                "session_id": sid, "transcript_path": str(transcript), "reason": "prompt_input_exit", "cwd": self.tmp.name,
+            }))
+            spawner.assert_not_called()
+
+            # 3. Above threshold (95.5k >= 80k) -> spawns detached exit-worker!
+            sunbeam_config.update_setting("shake-min-context", "80k")
+            self.assertTrue(sunbeam_hook.handle_session_end({
+                "session_id": sid, "transcript_path": str(transcript), "reason": "prompt_input_exit", "cwd": self.tmp.name,
+            }))
+            spawner.assert_called_once_with(str(transcript), "prompt_input_exit", self.tmp.name)
+
+            # 4. Disabled via shake-on-exit=off -> skipped
+            spawner.reset_mock()
+            sunbeam_config.update_setting("shake-on-exit", "off")
+            self.assertFalse(sunbeam_hook.handle_session_end({
+                "session_id": sid, "transcript_path": str(transcript), "reason": "prompt_input_exit", "cwd": self.tmp.name,
+            }))
+            spawner.assert_not_called()
+
+            # 5. Non-exit reasons (e.g. "resume") are rejected by allowlist
+            sunbeam_config.update_setting("shake-on-exit", "on")
+            self.assertFalse(sunbeam_hook.handle_session_end({
+                "session_id": sid, "transcript_path": str(transcript), "reason": "resume", "cwd": self.tmp.name,
+            }))
+            spawner.assert_not_called()
+
+    def test_loop1_hardening_live_turn_boundary_nested_secrets_corrupt_cfg_and_banners(self):
+        # 1. Stale assistant text from a prior turn must NOT bleed past the latest human prompt!
+        t_cross = Path(self.tmp.name) / "cross_turn.jsonl"
+        t_cross.write_text(
+            "\n".join([
+                json.dumps({"type": "user", "message": {"role": "user", "content": "Old task"}}),
+                json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "STALE_PRIOR_TURN_PROSE"}]}}),
+                json.dumps({"type": "user", "message": {"role": "user", "content": "Brand new task"}}),
+            ]),
+            encoding="utf-8",
+        )
+        asst, usr = sunbeam_hook.extract_live_turn_context(str(t_cross))
+        self.assertEqual(usr, "Brand new task")
+        self.assertEqual(asst, "")
+
+        # 2. Nested secrets & WebFetch query params scrubbed from remote fold query
+        q_mcp = sunbeam_hook.build_query(
+            "mcp__api__call",
+            {"headers": {"Authorization": "Bearer TOP_SECRET_JWT"}, "nested": {"api_key": "SECRET_KEY_2"}, "repo": "org/app"},
+            "Check endpoint",
+        )
+        self.assertNotIn("TOP_SECRET_JWT", q_mcp)
+        self.assertNotIn("SECRET_KEY_2", q_mcp)
+        self.assertIn("org/app", q_mcp)
+
+        q_wf = sunbeam_hook.build_query(
+            "WebFetch",
+            {"url": "https://docs.example.org/v2/guide?token=SECRET_QS&page=1", "prompt": "Summarize"},
+            "",
+        )
+        self.assertIn("https://docs.example.org/v2/guide", q_wf)
+        self.assertNotIn("SECRET_QS", q_wf)
+
+        # 3. Double-fold prevention catches all Sunbeam MCP banners
+        for banner in ("[Sunbeam Spotlight · x]", "[Sunbeam Repo Search · x]", "[Sunbeam Log · x]"):
+            self.assertIsNone(
+                sunbeam_hook.handle_post_tool({
+                    "session_id": "dup",
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "cat out.txt"},
+                    "tool_response": {"stdout": banner + "\n" + "\n".join(f"ln {i}" for i in range(150))},
+                })
+            )
+
+        # 4. Corrupt config JSON fails closed (url == ""), never routes to fallback loopback
+        self.cfg_path.write_text("{corrupt json", encoding="utf-8")
+        os.environ.pop("SUNBEAM_URL", None)
+        self.assertEqual(sunbeam_config.load_saved_config()["url"], "")
+
+    def test_loop2_secret_redaction_url_dots_proxy_bypass_and_ancestor_pid(self):
+        # 1. Quoted secrets, JSON secrets, Cookie headers, and DB URL userinfo are ALL redacted
+        samples = [
+            ('password="SuperSecret99"', "SuperSecret99"),
+            ('{"password": "abc\\"def_ESCAPED_SECRET"}', "ESCAPED_SECRET"),
+            ("api_key='my_secret_123'", "my_secret_123"),
+            ('{"private_key": "pk_secret_123456"}', "pk_secret_123456"),
+            ('{"access_token": "eyJhbGciOiJIUzI1NiJ9.payload12345.sig999"}', "eyJhbGciOiJIUzI1NiJ9"),
+            ("Authorization: Bearer my_super_secret_token_12345", "my_super_secret_token_12345"),
+            ("authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+            ("Proxy-Authorization: Bearer proxy_tok_999", "proxy_tok_999"),
+            ('curl -H "Authorization: Bearer header_tok_999" https://example.com', "header_tok_999"),
+            ("curl -u alice:hunter2 https://example.com/api", "hunter2"),
+            ("curl https://alice:hunter2@example.com/api", "hunter2"),
+            ("curl https://token_only_999@example.com/api", "token_only_999"),
+            ("Cookie: sessionid=abc123xyz", "abc123xyz"),
+            ("postgres://admin:pgpass99@db.internal/prod", "pgpass99"),
+        ]
+        for raw, secret in samples:
+            cleaned = sunbeam_hook.redact_secret_text(raw)
+            self.assertNotIn(secret, cleaned, f"Secret leaked in: {cleaned!r}")
+        self.assertNotIn("pgpass99", sunbeam_hook.sanitize_url_for_query("postgres://admin:pgpass99@db.internal/prod?ssl=1"))
+
+        # 2. Percent-encoded dot segments rejected in normalize_base_url
+        for bad_url in ("https://example.org/%2e%2e/admin", "https://example.org/%2E/v1", "http://[::1%25lo0]:8091"):
+            with self.assertRaises(ValueError):
+                sunbeam_config.normalize_base_url(bad_url)
+
+        # 3. _LoopbackDirectProxyHandler bypasses HTTP_PROXY for loopback even when NO_PROXY is unset!
+        old_no = os.environ.pop("NO_PROXY", None)
+        old_http = os.environ.get("HTTP_PROXY")
+        os.environ["HTTP_PROXY"] = "http://127.0.0.1:1"
+        try:
+            res = sunbeam_hook.call_sunbeam_fold(
+                f"http://127.0.0.1:{self.port}",
+                "a\nb\nc",
+                "q",
+                "high",
+                0.2,
+                "s-proxy",
+                2.0,
+            )
+            self.assertIn("folded_document", res)
+        finally:
+            if old_no is not None:
+                os.environ["NO_PROXY"] = old_no
+            if old_http is not None:
+                os.environ["HTTP_PROXY"] = old_http
+            else:
+                os.environ.pop("HTTP_PROXY", None)
+
+        # 4. _find_claude_ancestor_pid returns 0 if no claude/node, and walks multi-hop sh -> timeout -> claude!
+        fake_ps = mock.Mock(returncode=0, stdout="1 timeout\n")
+        with mock.patch("subprocess.run", return_value=fake_ps):
+            self.assertEqual(sunbeam_hook._find_claude_ancestor_pid(), 0)
+
+        hops = [
+            mock.Mock(returncode=0, stdout="500 sh\n"),
+            mock.Mock(returncode=0, stdout="400 timeout\n"),
+            mock.Mock(returncode=0, stdout="1 claude\n"),
+        ]
+        with mock.patch("os.getppid", return_value=600), mock.patch("subprocess.run", side_effect=hops):
+            self.assertEqual(sunbeam_hook._find_claude_ancestor_pid(), 400)
 
 
 if __name__ == "__main__":

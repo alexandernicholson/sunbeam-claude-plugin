@@ -5,21 +5,25 @@
     "url": "https://github.com/alexandernicholson"
   },
   "metadata": {
-    "description": "Sunbeam context-folding and compaction-anchoring plugin for Claude Code"
+    "description": "Full-stack Sunbeam context-folding, MCP spotlight, scout subagent, and instant session compaction plugin for Claude Code"
   },
   "plugins": [
     {
       "name": "sunbeam",
       "source": "./",
-      "description": "Attention-trained adaptive context folding and PreCompact evidence anchoring for Claude Code via Sunbeam /v1/fold.",
-      "version": "0.2.3",
+      "description": "Full-stack attention-trained context folding for Claude Code: adaptive PostToolUse hooks, 5 Sunbeam MCP spotlight tools, sunbeam-scout subagent, instant Sunbeam compaction, and automatic exit-shake.",
+      "version": "0.3.0",
       "license": "Apache-2.0",
       "keywords": [
         "sunbeam",
         "context-folding",
+        "spotlight",
         "context-compression",
         "compaction",
-        "hooks"
+        "mcp",
+        "hooks",
+        "subagent",
+        "skill"
       ]
     }
   ]

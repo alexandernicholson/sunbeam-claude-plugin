@@ -1,0 +1,1600 @@
+#!/usr/bin/env python3
+"""
+Sunbeam Transcript Shake, Pre-Resume Shrinking & Instant Sunbeam Compact (pure Python 3 stdlib).
+
+Supports two complementary, recall-first context reduction engines for Claude Code 2.1.x JSONL sessions:
+  - Mode A (`shake_session`): Surgically folds bulky historical `tool_result` blocks in the active
+    `parentUuid` chain using hindsight queries, while keeping the most recent `K` turns, all human
+    prompts, all assistant messages (including cryptographic `thinking` signatures), and all `Edit`/
+    `Write` diffs 100% verbatim. Supports `estimate`, `fork` (never mutates live session), and
+    `in_place` (used only after verified `SessionEnd` PID exit with `flock` + TOCTOU guard
+    + `.jsonl.gz` undo backup outside `~/.claude/projects/`).
+  - Mode B (`compact_session`): Instant 1–3s Sunbeam Compaction — distills verbatim high-signal
+    evidence & modified files from the active transcript via Sunbeam `/v1/fold`, preserves recent
+    complete turns verbatim, and writes a native Claude Code `compact_boundary` + `isCompactSummary`
+    fork (`<new-uuid>.jsonl`) ready for immediate `claude --resume <new-uuid>`.
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import fcntl
+import gzip
+import hashlib
+import json
+import os
+import re
+import stat
+import sys
+import tempfile
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from sunbeam_client import (  # noqa: E402
+    BACKUP_DIR,
+    LOCK_DIR,
+    STATE_DIR,
+    call_sunbeam_fold,
+    cwd_hash,
+    ensure_secure_dir,
+    is_already_folded,
+    is_bash_file_view,
+    load_cwd_session,
+    read_secure,
+    record_stat,
+    redact_secret_text,
+    render_low_conf_preview,
+    request_error,
+    safe_input_summary,
+    sanitize_url_for_query,
+    session_hash,
+    write_secure,
+)
+from sunbeam_config import load_effective_config  # noqa: E402
+
+CLAUDE_PROJECTS_DIR = Path.home() / ".claude" / "projects"
+
+_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_ELIGIBLE_SHAKE_TOOLS = frozenset({"Read", "Bash", "Grep", "WebFetch"})
+_TRUE_EXIT_REASONS = frozenset({"prompt_input_exit", "logout", "sigint", "sigterm", "eof"})
+_MAX_BACKUP_COUNT = 10
+_MAX_TRANSCRIPT_BYTES = 256 * 1024 * 1024
+
+
+def _is_valid_uuid(s: str) -> bool:
+    return bool(_UUID_RE.fullmatch((s or "").strip()))
+
+
+def _encode_claude_cwd(cwd: str) -> str:
+    try:
+        norm = os.path.realpath(cwd)
+    except OSError:
+        norm = cwd
+    return re.sub(r"[^A-Za-z0-9]", "-", norm)
+
+
+def _validate_transcript_path(path: Path) -> Path:
+    if "\x00" in str(path):
+        raise ValueError("Invalid transcript path.")
+    if path.suffix != ".jsonl":
+        raise ValueError("Transcript path must end with .jsonl.")
+    proj_root = CLAUDE_PROJECTS_DIR.resolve()
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        raise FileNotFoundError(f"Transcript not found: {path.name}") from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ValueError("Transcript must be a regular non-symlink file.")
+    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+        raise ValueError("Transcript is not owned by the current user.")
+
+    resolved = path.resolve()
+    if proj_root not in resolved.parents:
+        raise ValueError("Transcript path must reside inside Claude Code's projects directory.")
+    if any(part.lower() == "subagents" for part in resolved.relative_to(proj_root).parts):
+        raise ValueError("Refusing to shake a subagent sidechain transcript.")
+    # Standard Claude Code layout is `<CLAUDE_PROJECTS_DIR>/<encoded-project>/<session-uuid>.jsonl`
+    if resolved.parent.parent != proj_root:
+        raise ValueError("Transcript path must be a direct session file inside a Claude project directory.")
+    return resolved
+
+
+def _read_bytes_and_identity_nofollow(
+    path: Path, max_bytes: int = _MAX_TRANSCRIPT_BYTES
+) -> tuple[bytes, tuple[int, int, int, int, str]]:
+    """Reads bytes AND computes file identity from the exact same `O_NOFOLLOW` fd (zero TOCTOU)."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("Transcript is not a regular file.")
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise ValueError("Transcript is not owned by the current user.")
+        if st.st_size > max_bytes:
+            raise ValueError("Transcript exceeds safety size limit.")
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            data = f.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError("Transcript exceeds safety size limit.")
+        tail = data[-4096:] if len(data) > 4096 else data
+        ident = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, hashlib.sha256(tail).hexdigest())
+        return data, ident
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _read_bytes_nofollow(path: Path, max_bytes: int = _MAX_TRANSCRIPT_BYTES) -> bytes:
+    data, _ = _read_bytes_and_identity_nofollow(path, max_bytes=max_bytes)
+    return data
+
+
+def resolve_transcript_path(session_or_path: str = "", cwd: str = "") -> Path:
+    """Safely locates a Claude Code session JSONL by UUID, explicit path, or active cwd (never crosses projects)."""
+    arg = (session_or_path or "").strip()
+    if arg:
+        if _is_valid_uuid(arg):
+            matches = [
+                p
+                for p in CLAUDE_PROJECTS_DIR.glob(f"*/{arg}.jsonl")
+                if not p.is_symlink() and not any(part.lower() == "subagents" for part in p.parts)
+            ]
+            if not matches:
+                raise FileNotFoundError(f"No Claude Code session found for ID {arg}")
+            matches.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            return _validate_transcript_path(matches[0])
+        return _validate_transcript_path(Path(arg).expanduser())
+
+    use_cwd = cwd or os.getcwd()
+    state = load_cwd_session(use_cwd, max_age_s=86400.0)
+    if state:
+        tp = str(state.get("transcript_path") or "").strip()
+        if tp:
+            p = Path(tp)
+            if p.is_file() and not p.is_symlink():
+                try:
+                    return _validate_transcript_path(p)
+                except ValueError:
+                    pass
+        sid = str(state.get("session_id") or "").strip()
+        if _is_valid_uuid(sid):
+            try:
+                return resolve_transcript_path(sid, use_cwd)
+            except FileNotFoundError:
+                pass
+
+    proj_dir = CLAUDE_PROJECTS_DIR / _encode_claude_cwd(use_cwd)
+    if proj_dir.is_dir() and not proj_dir.is_symlink():
+        cands = [p for p in proj_dir.glob("*.jsonl") if p.is_file() and not p.is_symlink()]
+        if cands:
+            cands.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            return _validate_transcript_path(cands[0])
+
+    raise FileNotFoundError(
+        "No Claude Code session found for this directory. Pass an explicit <session-uuid>."
+    )
+
+
+def _file_identity(path: Path) -> tuple[int, int, int, int, str]:
+    """Snapshot `(st_dev, st_ino, st_size, st_mtime_ns, tail_sha256)` via `O_NOFOLLOW` for TOCTOU protection."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("Transcript is not a regular file.")
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise ValueError("Transcript is not owned by the current user.")
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            if st.st_size > 4096:
+                f.seek(st.st_size - 4096)
+            tail = f.read(4096)
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, hashlib.sha256(tail).hexdigest())
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _acquire_session_lock(session_id: str) -> int | None:
+    if not ensure_secure_dir(LOCK_DIR):
+        return None
+    lock_path = LOCK_DIR / f"{session_hash(session_id)}.lock"
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(lock_path), flags, 0o600)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or (hasattr(os, "getuid") and st.st_uid != os.getuid()):
+            os.close(fd)
+            return None
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except OSError:
+        os.close(fd)
+        return None
+
+
+def _release_session_lock(fd: int | None) -> None:
+    if fd is None:
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def _parse_jsonl_bytes_strict(raw_bytes: bytes) -> tuple[list[str], list[dict[str, Any]]]:
+    raw_text = raw_bytes.decode("utf-8")
+    raw_lines = [ln for ln in raw_text.splitlines() if ln.strip()]
+    rows: list[dict[str, Any]] = []
+    for idx, ln in enumerate(raw_lines):
+        obj = json.loads(ln)
+        if not isinstance(obj, dict):
+            raise ValueError(f"Line {idx + 1} is not a JSON object.")
+        rows.append(obj)
+    return raw_lines, rows
+
+
+def _parse_jsonl_strict(path: Path) -> tuple[list[str], list[dict[str, Any]]]:
+    """Reads via `O_NOFOLLOW` and parses every non-empty line; aborts if any line is malformed/truncated."""
+    return _parse_jsonl_bytes_strict(_read_bytes_nofollow(path))
+
+
+def _extract_active_chain(rows: list[dict[str, Any]]) -> tuple[list[int], int | None]:
+    """
+    Resolves the active `parentUuid` chain from the active leaf back to the latest `compact_boundary`
+    (or root). Handles stale `last-prompt.leafUuid` safely by checking whether newer non-sidechain
+    nodes exist after `last-prompt` or descend from `leafUuid`.
+    """
+    by_uuid: dict[str, int] = {}
+    children_of: dict[str, list[str]] = {}
+    leaf_uuid: str | None = None
+    leaf_prompt_idx = -1
+    last_node_uuid: str | None = None
+    last_node_idx = -1
+
+    for i, r in enumerate(rows):
+        u = r.get("uuid")
+        if isinstance(u, str) and u:
+            by_uuid[u] = i
+            if r.get("type") in ("user", "assistant", "system", "attachment") and not r.get("isSidechain"):
+                last_node_uuid = u
+                last_node_idx = i
+                pu = r.get("parentUuid")
+                if isinstance(pu, str) and pu:
+                    children_of.setdefault(pu, []).append(u)
+        if r.get("type") == "last-prompt" and isinstance(r.get("leafUuid"), str) and r["leafUuid"]:
+            leaf_uuid = r["leafUuid"]
+            leaf_prompt_idx = i
+
+    use_leaf = (
+        leaf_uuid is not None
+        and leaf_uuid in by_uuid
+        and not rows[by_uuid[leaf_uuid]].get("isSidechain")
+        and leaf_prompt_idx >= last_node_idx
+        and not children_of.get(leaf_uuid)
+    )
+    cur = leaf_uuid if use_leaf else last_node_uuid
+    if not cur:
+        return [], None
+
+    chain: list[int] = []
+    visited: set[str] = set()
+    boundary_idx: int | None = None
+    while cur and cur in by_uuid and cur not in visited:
+        visited.add(cur)
+        idx = by_uuid[cur]
+        row = rows[idx]
+        chain.append(idx)
+        if row.get("type") == "system" and row.get("subtype") == "compact_boundary":
+            boundary_idx = idx
+            break
+        pu = row.get("parentUuid")
+        cur = pu if isinstance(pu, str) and pu else None
+
+    chain.reverse()
+    return chain, boundary_idx
+
+
+def _extract_usage_tokens(rows: list[dict[str, Any]]) -> int:
+    for r in reversed(rows):
+        msg = r.get("message") if isinstance(r.get("message"), dict) else None
+        if not msg:
+            continue
+        u = msg.get("usage")
+        if isinstance(u, dict):
+            try:
+                tot = (
+                    int(u.get("input_tokens") or 0)
+                    + int(u.get("cache_creation_input_tokens") or 0)
+                    + int(u.get("cache_read_input_tokens") or 0)
+                    + int(u.get("output_tokens") or 0)
+                )
+            except (TypeError, ValueError):
+                continue
+            if tot > 0:
+                return tot
+    return 0
+
+
+def _is_human_prompt_row(row: dict[str, Any]) -> str | None:
+    """Returns cleaned human prompt text if `row` is a real human turn (not meta/tool_result/summary)."""
+    if row.get("type") != "user" or row.get("isMeta") or row.get("isCompactSummary") or row.get("isSidechain"):
+        return None
+    msg = row.get("message")
+    if not isinstance(msg, dict):
+        return None
+    c = msg.get("content")
+    if isinstance(c, str):
+        s = c.strip()
+        if not s or s.startswith(("<system-reminder>", "<local-command-", "<command-name>")):
+            return None
+        return s
+    if isinstance(c, list):
+        if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in c):
+            return None
+        parts = [
+            str(b.get("text") or "").strip()
+            for b in c
+            if isinstance(b, dict) and b.get("type") == "text"
+        ]
+        joined = "\n".join(p for p in parts if p and not p.startswith(("<system-reminder>", "<local-command-")))
+        return joined or None
+    return None
+
+
+def _assistant_text(row: dict[str, Any]) -> str:
+    if row.get("type") != "assistant":
+        return ""
+    msg = row.get("message")
+    if not isinstance(msg, dict):
+        return ""
+    c = msg.get("content")
+    if isinstance(c, str):
+        return c.strip()
+    if isinstance(c, list):
+        parts = [
+            str(b.get("text") or "").strip()
+            for b in c
+            if isinstance(b, dict) and b.get("type") == "text"
+        ]
+        return "\n".join(p for p in parts if p)
+    return ""
+
+
+def _tool_input_summary(tool_name: str, tool_input: dict[str, Any]) -> str:
+    parts = [f"Tool: {tool_name}"]
+    if tool_name == "Bash":
+        desc = redact_secret_text(str(tool_input.get("description") or "").strip())
+        cmd_raw = str(tool_input.get("command") or "").strip()
+        cmd = redact_secret_text(cmd_raw)
+        if desc:
+            parts.append(f"Command purpose: {desc[:250]}")
+        if cmd:
+            parts.append(f"Command: {cmd[:300]}")
+        if is_bash_file_view(cmd_raw):
+            parts.append("Find the core definitions, build targets, configuration, entrypoints, and logic in this file.")
+    elif tool_name == "Read":
+        fp = str(tool_input.get("file_path") or "").strip()
+        if fp:
+            parts.append(f"File: {fp}")
+        parts.append("Find the core definitions, build targets, configuration, entrypoints, and logic in this file.")
+    elif tool_name == "Grep":
+        pat = redact_secret_text(str(tool_input.get("pattern") or "").strip())
+        path = str(tool_input.get("path") or "").strip()
+        if pat:
+            parts.append(f"Search pattern: {pat[:200]}")
+        if path:
+            parts.append(f"Path: {path[:200]}")
+    elif tool_name == "WebFetch":
+        url = sanitize_url_for_query(str(tool_input.get("url") or ""))
+        pr = redact_secret_text(str(tool_input.get("prompt") or "").strip())
+        if url:
+            parts.append(f"URL: {url}")
+        if pr:
+            parts.append(f"Focus: {pr[:300]}")
+    else:
+        summary = safe_input_summary(tool_input)
+        if summary:
+            parts.append("Args: " + summary)
+    return "\n".join(parts)
+
+
+def _is_tool_eligible_for_shake(tool_name: str) -> bool:
+    if not tool_name:
+        return False
+    if tool_name.startswith(("mcp__sunbeam__", "mcp__plugin_sunbeam_")):
+        return False
+    return tool_name in _ELIGIBLE_SHAKE_TOOLS or tool_name.startswith("mcp__")
+
+
+def _extract_text_segments(content: Any) -> tuple[bool, list[tuple[int | None, str]]]:
+    """
+    Returns `(is_eligible_text_only, [(block_index_or_None, text), ...])`.
+    Rejects any `tool_result` containing `image`, `document`, or `tool_reference` blocks.
+    """
+    if isinstance(content, str):
+        return True, [(None, content)]
+    if isinstance(content, list):
+        segs: list[tuple[int | None, str]] = []
+        for idx, blk in enumerate(content):
+            if not isinstance(blk, dict):
+                return False, []
+            btype = blk.get("type")
+            if btype in ("image", "document", "tool_reference"):
+                return False, []
+            if btype == "text" and isinstance(blk.get("text"), str):
+                segs.append((idx, blk["text"]))
+        return bool(segs), segs
+    return False, []
+
+
+def _is_narrow_read(tool_name: str, tool_input: dict[str, Any], min_lines: int) -> bool:
+    if tool_name != "Read":
+        return False
+    req_limit = tool_input.get("limit")
+    req_offset = tool_input.get("offset")
+    is_int_limit = isinstance(req_limit, int) and not isinstance(req_limit, bool) and req_limit > 0
+    is_int_offset = isinstance(req_offset, int) and not isinstance(req_offset, bool) and req_offset > 0
+    return (is_int_offset and (not is_int_limit or req_limit <= 300)) or (
+        is_int_limit and req_limit <= max(min_lines, 150)
+    )
+
+
+def _collect_shake_candidates(
+    rows: list[dict[str, Any]],
+    active_chain: list[int],
+    *,
+    keep_recent_turns: int,
+    min_lines: int,
+    min_chars: int,
+    override_query: str = "",
+) -> tuple[list[dict[str, Any]], str]:
+    """Identifies all eligible historical `tool_result` segments in `active_chain` with hindsight queries."""
+    tool_uses: dict[str, tuple[str, dict[str, Any], int]] = {}
+    human_turn_positions: list[tuple[int, str]] = []
+    for pos, r_idx in enumerate(active_chain):
+        r = rows[r_idx]
+        hp = _is_human_prompt_row(r)
+        if hp:
+            human_turn_positions.append((pos, hp))
+        if r.get("type") == "assistant" and isinstance(r.get("message"), dict):
+            c = r["message"].get("content")
+            if isinstance(c, list):
+                for blk in c:
+                    if isinstance(blk, dict) and blk.get("type") == "tool_use":
+                        tid = str(blk.get("id") or "")
+                        tname = str(blk.get("name") or "")
+                        tinput = blk.get("input") if isinstance(blk.get("input"), dict) else {}
+                        if tid:
+                            tool_uses[tid] = (tname, tinput, pos)
+
+    active_goal = override_query.strip() or (human_turn_positions[-1][1] if human_turn_positions else "")
+
+    # Strictly respect `keep_recent_turns`: never fold inside turns the user asked to preserve!
+    if keep_recent_turns <= 0:
+        cutoff_pos = len(active_chain)
+    elif len(human_turn_positions) > keep_recent_turns:
+        cutoff_pos = human_turn_positions[-keep_recent_turns][0]
+    else:
+        cutoff_pos = 0
+
+    turn_idx_for_pos: list[int] = []
+    cur_turn = -1
+    ht_idx = 0
+    for pos in range(len(active_chain)):
+        while ht_idx < len(human_turn_positions) and human_turn_positions[ht_idx][0] <= pos:
+            cur_turn = ht_idx
+            ht_idx += 1
+        turn_idx_for_pos.append(cur_turn)
+
+    total_turns = len(human_turn_positions)
+    candidates: list[dict[str, Any]] = []
+
+    for pos in range(cutoff_pos):
+        r_idx = active_chain[pos]
+        r = rows[r_idx]
+        if r.get("type") != "user" or r.get("isMeta") or r.get("isSidechain") or r.get("isCompactSummary"):
+            continue
+        msg = r.get("message")
+        if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
+            continue
+
+        prev_asst = ""
+        for back in range(pos - 1, max(-1, pos - 6), -1):
+            t = _assistant_text(rows[active_chain[back]])
+            if t:
+                prev_asst = t[-350:]
+                break
+        next_asst = ""
+        for fwd in range(pos + 1, min(len(active_chain), pos + 6)):
+            t = _assistant_text(rows[active_chain[fwd]])
+            if t:
+                next_asst = t[:450]
+                break
+
+        t_idx = turn_idx_for_pos[pos]
+        turn_prompt = human_turn_positions[t_idx][1] if 0 <= t_idx < total_turns else ""
+        turns_ago = (total_turns - 1 - t_idx) if 0 <= t_idx < total_turns else 99
+
+        for blk_idx, blk in enumerate(msg["content"]):
+            if not isinstance(blk, dict) or blk.get("type") != "tool_result":
+                continue
+            tid = str(blk.get("tool_use_id") or "")
+            tu = tool_uses.get(tid)
+            if not tu:
+                continue
+            tool_name, tool_input, _ = tu
+            if not _is_tool_eligible_for_shake(tool_name):
+                continue
+            is_error = bool(blk.get("is_error"))
+            ok_text, segs = _extract_text_segments(blk.get("content"))
+            if not ok_text:
+                continue
+
+            if _is_narrow_read(tool_name, tool_input, min_lines) and turns_ago < keep_recent_turns + 2:
+                continue
+
+            for sub_idx, raw_text in segs:
+                if is_already_folded(raw_text):
+                    continue
+                n_lines = len(raw_text.splitlines())
+                n_chars = len(raw_text)
+                if is_error and n_lines < max(120, min_lines * 2) and n_chars < max(6000, min_chars * 2):
+                    continue
+                if n_lines < min_lines and n_chars < min_chars:
+                    continue
+
+                q_parts: list[str] = []
+                if active_goal:
+                    q_parts.append(f"Current task: {redact_secret_text(active_goal)[:600]}")
+                if turn_prompt and turn_prompt != active_goal:
+                    q_parts.append(f"Original request: {redact_secret_text(turn_prompt)[:400]}")
+                q_parts.append(_tool_input_summary(tool_name, tool_input))
+                if prev_asst:
+                    q_parts.append(f"Intent: {redact_secret_text(prev_asst)}")
+                if next_asst:
+                    q_parts.append(f"Follow-up findings: {redact_secret_text(next_asst)}")
+                if is_error:
+                    q_parts.append("Preserve every error message, exit code, failing assertion, file/line, and stack trace.")
+                query = "\n".join(q_parts)[:2400]
+
+                is_file_view = (
+                    tool_name in ("Read", "WebFetch")
+                    or tool_name.startswith("mcp__")
+                    or (tool_name == "Bash" and is_bash_file_view(str(tool_input.get("command") or "")))
+                )
+                candidates.append(
+                    {
+                        "row_idx": r_idx,
+                        "blk_idx": blk_idx,
+                        "sub_idx": sub_idx,
+                        "tool_name": tool_name,
+                        "is_error": is_error,
+                        "is_file_view": is_file_view,
+                        "raw_text": raw_text,
+                        "n_lines": n_lines,
+                        "n_chars": n_chars,
+                        "query": query,
+                    }
+                )
+    return candidates, active_goal
+
+
+def _save_backup(src_path: Path, session_id: str, orig_bytes: bytes, meta: dict[str, Any]) -> Path | None:
+    sdir = BACKUP_DIR / session_hash(session_id)
+    if not ensure_secure_dir(sdir):
+        return None
+    ts_ns = time.time_ns()
+    ts = int(ts_ns // 1_000_000_000)
+    gz_path = sdir / f"{ts_ns}.jsonl.gz"
+    tmp_gz: Path | None = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(dir=str(sdir), prefix=".bak-", suffix=".gz")
+        tmp_gz = Path(tmp_name)
+        os.chmod(tmp_gz, 0o600)
+        with os.fdopen(fd, "wb") as raw_f:
+            with gzip.GzipFile(fileobj=raw_f, mode="wb", compresslevel=5) as gz:
+                gz.write(orig_bytes)
+        os.replace(tmp_gz, gz_path)
+    except OSError:
+        if tmp_gz is not None:
+            try:
+                tmp_gz.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return None
+
+    manifest = {
+        "session_id": session_id,
+        "original_path": str(src_path),
+        "backup_file": gz_path.name,
+        "sha256_orig": hashlib.sha256(orig_bytes).hexdigest(),
+        "bytes_before": len(orig_bytes),
+        "ts": ts,
+        **meta,
+    }
+    if not write_secure(sdir / "manifest.json", json.dumps(manifest, indent=2) + "\n"):
+        try:
+            gz_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None
+
+    try:
+        gzs = sorted(
+            [p for p in sdir.glob("*.jsonl.gz") if not p.is_symlink()],
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for old in gzs[2:]:
+            old.unlink(missing_ok=True)
+        all_dirs = sorted(
+            [d for d in BACKUP_DIR.iterdir() if not d.is_symlink() and d.is_dir()],
+            key=lambda d: d.stat().st_mtime,
+            reverse=True,
+        )
+        for old_d in all_dirs[_MAX_BACKUP_COUNT:]:
+            for f in old_d.iterdir():
+                if not f.is_symlink():
+                    f.unlink(missing_ok=True)
+            old_d.rmdir()
+    except OSError:
+        pass
+    return gz_path
+
+
+def _mirror_tool_use_result(row: dict[str, Any], raw_text: str, folded_text: str, tool_name: str) -> None:
+    """Mirrors folded text into `user.toolUseResult` ONLY on exact equality for Read/Bash/Grep/WebFetch."""
+    tur = row.get("toolUseResult")
+    if isinstance(tur, str):
+        if tur == raw_text:
+            row["toolUseResult"] = folded_text
+        return
+    if not isinstance(tur, dict):
+        return
+    if tool_name == "Bash":
+        for field in ("stdout", "stderr", "content"):
+            if tur.get(field) == raw_text:
+                tur[field] = folded_text
+    elif tool_name == "Read":
+        fobj = tur.get("file")
+        if isinstance(fobj, dict) and fobj.get("content") == raw_text:
+            fobj["content"] = folded_text
+            if isinstance(fobj.get("numLines"), int):
+                fobj["numLines"] = len(folded_text.splitlines())
+        elif tur.get("content") == raw_text:
+            tur["content"] = folded_text
+    elif tool_name == "Grep":
+        if tur.get("content") == raw_text:
+            tur["content"] = folded_text
+            if isinstance(tur.get("numLines"), int):
+                tur["numLines"] = len(folded_text.splitlines())
+    elif tool_name == "WebFetch":
+        if tur.get("result") == raw_text:
+            tur["result"] = folded_text
+            if isinstance(tur.get("bytes"), int):
+                tur["bytes"] = len(folded_text.encode("utf-8"))
+
+
+def _fsync_dir(dir_path: Path) -> None:
+    try:
+        dfd = os.open(str(dir_path), os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+
+
+def _write_jsonl_atomic(target: Path, lines: list[str]) -> None:
+    fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=".sunbeam-tmp-", suffix=".jsonl")
+    tmp = Path(tmp_name)
+    try:
+        os.chmod(tmp, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, target)
+        _fsync_dir(target.parent)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def shake_session(
+    transcript_path: Path,
+    *,
+    mode: str = "estimate",
+    keep_recent_turns: int | None = None,
+    budget: float | None = None,
+    query: str = "",
+    timeout_total_s: float = 30.0,
+) -> dict[str, Any]:
+    """
+    Mode A Tool-Result Shake:
+      - `mode="estimate"`: read-only scan returning reclaimable token estimate.
+      - `mode="fork"`: folds older bulky `tool_result`s into a brand-new sibling `<uuid>.jsonl`.
+      - `mode="in_place"`: folds older bulky `tool_result`s in-place with `flock` + TOCTOU guard
+        + `.jsonl.gz` undo backup (ONLY for exited sessions!).
+    """
+    if mode not in ("estimate", "fork", "in_place"):
+        raise ValueError(f"Unsupported shake mode: {mode}")
+
+    path = _validate_transcript_path(transcript_path)
+    orig_sid = path.stem
+    cfg, _ = load_effective_config()
+    eff_keep = int(cfg["shake_keep_recent_turns"] if keep_recent_turns is None else keep_recent_turns)
+    eff_budget = float(cfg["shake_budget"] if budget is None else budget)
+    min_lines = int(cfg["shake_min_lines"])
+    min_chars = int(cfg["shake_min_chars"])
+    effort = str(cfg["effort"])
+    concurrency = max(1, min(8, int(cfg["shake_concurrency"])))
+
+    lock_fd: int | None = None
+    if mode == "in_place":
+        lock_fd = _acquire_session_lock(orig_sid)
+        if lock_fd is None:
+            return {"ok": False, "skipped": "locked", "reason": "Another Sunbeam shake is active for this session."}
+
+    try:
+        orig_bytes_initial, orig_id = _read_bytes_and_identity_nofollow(path)
+        raw_lines, rows = _parse_jsonl_bytes_strict(orig_bytes_initial)
+        active_chain, _ = _extract_active_chain(rows)
+        active_tokens = _extract_usage_tokens(rows)
+
+        cands, active_goal = _collect_shake_candidates(
+            rows,
+            active_chain,
+            keep_recent_turns=eff_keep,
+            min_lines=min_lines,
+            min_chars=min_chars,
+            override_query=query,
+        )
+
+        cand_chars = sum(c["n_chars"] for c in cands)
+        est_savable_tokens = int((cand_chars * (1.0 - eff_budget)) / 4.0)
+        if mode == "estimate":
+            return {
+                "ok": True,
+                "mode": "estimate",
+                "session_id": orig_sid,
+                "transcript_path": str(path),
+                "active_tokens": active_tokens,
+                "eligible_blocks": len(cands),
+                "eligible_chars": cand_chars,
+                "est_tokens_savable": est_savable_tokens,
+                "keep_recent_turns": eff_keep,
+                "budget": eff_budget,
+                "active_goal": active_goal[:140],
+            }
+
+        if not cands:
+            return {
+                "ok": True,
+                "mode": mode,
+                "session_id": orig_sid,
+                "folded_blocks": 0,
+                "est_tokens_saved": 0,
+                "message": "No bulky historical tool outputs to shake (session is already lean).",
+            }
+
+        t_start = time.monotonic()
+        deadline = t_start + max(5.0, float(timeout_total_s))
+        req_timeout = min(max(2.0, float(cfg["timeout_ms"]) / 1000.0), 15.0)
+        fold_sid = f"shake-{orig_sid}"
+
+        def _fold_one(c: dict[str, Any]) -> tuple[dict[str, Any], str | None, int, float, str]:
+            rem = deadline - time.monotonic()
+            if rem <= 1.0:
+                return c, None, 0, 0.0, "Shake deadline reached."
+            use_budget = max(eff_budget, 0.35) if c["is_error"] else eff_budget
+            try:
+                res = call_sunbeam_fold(
+                    base_url=str(cfg["url"]),
+                    document=c["raw_text"],
+                    query=c["query"],
+                    effort=effort,
+                    budget=use_budget,
+                    session_id=fold_sid,
+                    timeout_s=min(req_timeout, rem),
+                    api_key=str(cfg.get("api_key") or ""),
+                )
+            except Exception as exc:
+                return c, None, 0, 0.0, request_error(exc)
+            if not isinstance(res, dict):
+                return c, None, 0, 0.0, "Sunbeam returned an invalid response."
+            folded = res.get("folded_document")
+            if not isinstance(folded, str) or not folded:
+                return c, None, 0, 0.0, ""
+            tier = str(res.get("abstention_tier") or "hit")
+            n_kept = max(0, int(res.get("n_kept") or 0))
+            lat_ms = max(0.0, float(res.get("latency_ms") or 0.0))
+            n_lines = c["n_lines"]
+
+            if (tier == "no_hits" or n_kept == 0) and c["is_file_view"]:
+                folded, n_kept = render_low_conf_preview(c["raw_text"].splitlines(), res, use_budget)
+                tier = "preview"
+
+            comp_pct = max(0.0, round(100.0 * (1.0 - (min(n_kept, n_lines) / max(n_lines, 1))), 1))
+            if tier == "no_hits":
+                out_text = (
+                    f"[Sunbeam · Shake · {c['tool_name']} · 0/{n_lines} relevant lines · "
+                    f"{effort} · {lat_ms:.0f}ms]"
+                )
+            else:
+                tier_tag = f" · {tier}" if tier != "hit" else ""
+                banner = (
+                    f"[Sunbeam · Shake · {c['tool_name']} · {n_kept}/{n_lines} lines (-{comp_pct:.1f}%)"
+                    f"{tier_tag} · {effort} · {lat_ms:.0f}ms]"
+                )
+                out_text = f"{banner}\n{folded}"
+
+            if len(out_text) >= int(len(c["raw_text"]) * 0.90):
+                return c, None, 0, lat_ms, ""
+            return c, out_text, n_kept, lat_ms, ""
+
+        results: list[tuple[dict[str, Any], str | None, int, float, str]] = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
+            futs = [pool.submit(_fold_one, c) for c in cands]
+            for fut in concurrent.futures.as_completed(futs):
+                try:
+                    results.append(fut.result())
+                except Exception as exc:
+                    results.append(({}, None, 0, 0.0, request_error(exc)))
+
+        modified_rows: dict[int, dict[str, Any]] = {}
+        folded_count = 0
+        error_count = 0
+        first_error = ""
+        chars_saved = 0
+        lines_in_tot = 0
+        lines_kept_tot = 0
+
+        for c, out_text, n_kept, _, err_msg in results:
+            if err_msg:
+                error_count += 1
+                if not first_error:
+                    first_error = err_msg
+            if out_text is None or not c:
+                continue
+            r_idx = c["row_idx"]
+            row = modified_rows.setdefault(r_idx, json.loads(raw_lines[r_idx]))
+            blk = row["message"]["content"][c["blk_idx"]]
+            if c["sub_idx"] is None:
+                blk["content"] = out_text
+            else:
+                blk["content"][c["sub_idx"]]["text"] = out_text
+            _mirror_tool_use_result(row, c["raw_text"], out_text, c["tool_name"])
+            folded_count += 1
+            chars_saved += max(0, len(c["raw_text"]) - len(out_text))
+            lines_in_tot += c["n_lines"]
+            lines_kept_tot += n_kept
+
+        if folded_count == 0:
+            if error_count > 0:
+                return {
+                    "ok": False,
+                    "mode": mode,
+                    "session_id": orig_sid,
+                    "folded_blocks": 0,
+                    "est_tokens_saved": 0,
+                    "error": first_error,
+                    "reason": first_error,
+                }
+            return {
+                "ok": True,
+                "mode": mode,
+                "session_id": orig_sid,
+                "folded_blocks": 0,
+                "est_tokens_saved": 0,
+                "message": "Sunbeam could not shrink any historical blocks by >=10%.",
+            }
+
+        est_tokens_saved = chars_saved // 4
+        elapsed_ms = round((time.monotonic() - t_start) * 1000.0, 1)
+
+        if mode == "fork":
+            new_sid = str(uuid.uuid4())
+            out_lines: list[str] = []
+            for idx, orig_ln in enumerate(raw_lines):
+                d = modified_rows[idx] if idx in modified_rows else json.loads(orig_ln)
+                if "sessionId" in d:
+                    d["sessionId"] = new_sid
+                if "session_id" in d:
+                    d["session_id"] = new_sid
+                out_lines.append(json.dumps(d, ensure_ascii=False, separators=(",", ":")))
+            fork_path = path.parent / f"{new_sid}.jsonl"
+            _write_jsonl_atomic(fork_path, out_lines)
+            record_stat(
+                {
+                    "ts": round(time.time(), 1),
+                    "event": "shake_fork",
+                    "folded_blocks": folded_count,
+                    "n_lines": lines_in_tot,
+                    "n_kept": lines_kept_tot,
+                    "est_tokens_saved": est_tokens_saved,
+                    "latency_ms": elapsed_ms,
+                }
+            )
+            return {
+                "ok": True,
+                "mode": "fork",
+                "session_id": orig_sid,
+                "new_session_id": new_sid,
+                "fork_path": str(fork_path),
+                "folded_blocks": folded_count,
+                "est_tokens_saved": est_tokens_saved,
+                "elapsed_ms": elapsed_ms,
+                "resume_cmd": f"claude --resume {new_sid}",
+            }
+
+        orig_bytes, cur_id = _read_bytes_and_identity_nofollow(path)
+        if cur_id != orig_id:
+            return {
+                "ok": False,
+                "skipped": "modified",
+                "reason": "Session file changed during shake (likely resumed); aborted safely.",
+            }
+        bak = _save_backup(
+            path,
+            orig_sid,
+            orig_bytes,
+            {"n_shaken": folded_count, "est_tokens_saved": est_tokens_saved},
+        )
+        if bak is None:
+            return {
+                "ok": False,
+                "skipped": "backup_failed",
+                "reason": "Could not write verified undo backup; aborted in-place shake safely.",
+            }
+        out_lines = [
+            json.dumps(modified_rows[i], ensure_ascii=False, separators=(",", ":"))
+            if i in modified_rows
+            else raw_lines[i]
+            for i in range(len(raw_lines))
+        ]
+        if _file_identity(path) != orig_id:
+            return {
+                "ok": False,
+                "skipped": "modified",
+                "reason": "Session file changed right before commit; aborted safely.",
+            }
+        _write_jsonl_atomic(path, out_lines)
+        record_stat(
+            {
+                "ts": round(time.time(), 1),
+                "event": "shake_in_place",
+                "folded_blocks": folded_count,
+                "n_lines": lines_in_tot,
+                "n_kept": lines_kept_tot,
+                "est_tokens_saved": est_tokens_saved,
+                "latency_ms": elapsed_ms,
+            }
+        )
+        return {
+            "ok": True,
+            "mode": "in_place",
+            "session_id": orig_sid,
+            "folded_blocks": folded_count,
+            "est_tokens_saved": est_tokens_saved,
+            "elapsed_ms": elapsed_ms,
+            "backup_path": str(bak) if bak else "",
+        }
+    finally:
+        _release_session_lock(lock_fd)
+
+
+def _split_lines_into_chunks(text: str, max_chunk_chars: int = 100_000) -> list[str]:
+    """Splits text strictly on line boundaries so lines/code symbols are never chopped mid-line."""
+    if len(text) <= max_chunk_chars:
+        return [text]
+    chunks: list[str] = []
+    cur: list[str] = []
+    cur_len = 0
+    for ln in text.splitlines():
+        ln_len = len(ln) + 1
+        if cur and cur_len + ln_len > max_chunk_chars:
+            chunks.append("\n".join(cur))
+            cur = [ln]
+            cur_len = ln_len
+        else:
+            cur.append(ln)
+            cur_len += ln_len
+    if cur:
+        chunks.append("\n".join(cur))
+    return chunks
+
+
+def _extract_active_transcript_for_compact(
+    rows: list[dict[str, Any]],
+    active_chain: list[int],
+    keep_recent_turns: int,
+    *,
+    summary_cap: int = 24000,
+) -> tuple[str, str, list[str], list[int], int]:
+    """
+    Splits `active_chain` into:
+      - pre-tail plain-text transcript (for Sunbeam `/v1/fold`)
+      - active user goal
+      - list of touched/modified file paths (from Edit/Write/MultiEdit tool_uses)
+      - preserved tail row indices (recent complete human-to-assistant turns)
+      - `actual_keep`: exact count of preserved recent human turns
+    """
+    human_positions: list[tuple[int, str]] = []
+    for pos, r_idx in enumerate(active_chain):
+        hp = _is_human_prompt_row(rows[r_idx])
+        if hp:
+            human_positions.append((pos, hp))
+
+    if keep_recent_turns <= 0:
+        actual_keep = 0
+        tail_start_pos = len(active_chain)
+    elif len(human_positions) >= 2:
+        actual_keep = min(keep_recent_turns, len(human_positions) - 1)
+        tail_start_pos = human_positions[-actual_keep][0]
+    else:
+        actual_keep = 0
+        tail_start_pos = len(active_chain)
+
+    latest_goal = human_positions[-1][1] if human_positions else ""
+    pre_chain = active_chain[:tail_start_pos]
+    tail_chain = active_chain[tail_start_pos:]
+
+    touched_files: list[str] = []
+    seen_files: set[str] = set()
+    lines: list[str] = []
+
+    for r_idx in active_chain:
+        r = rows[r_idx]
+        if r.get("type") == "assistant" and isinstance(r.get("message"), dict):
+            c = r["message"].get("content")
+            if isinstance(c, list):
+                for blk in c:
+                    if isinstance(blk, dict) and blk.get("type") == "tool_use":
+                        if blk.get("name") in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+                            inp = blk.get("input") if isinstance(blk.get("input"), dict) else {}
+                            fp = str(inp.get("file_path") or inp.get("notebook_path") or "").strip()
+                            if fp and fp not in seen_files:
+                                seen_files.add(fp)
+                                touched_files.append(fp)
+
+    for r_idx in pre_chain:
+        r = rows[r_idx]
+        rtype = r.get("type")
+        if rtype not in ("user", "assistant") or r.get("isMeta") or r.get("isSidechain"):
+            continue
+        msg = r.get("message")
+        if not isinstance(msg, dict):
+            continue
+        c = msg.get("content")
+        role = str(msg.get("role") or rtype).upper()
+        # Preserve prior Sunbeam compaction summaries across chained compacts!
+        text_cap = summary_cap if r.get("isCompactSummary") else 2000
+        if isinstance(c, str) and c.strip():
+            lines.append(f"[{role}] {c.strip()[:text_cap]}")
+        elif isinstance(c, list):
+            for blk in c:
+                if not isinstance(blk, dict):
+                    continue
+                bt = blk.get("type")
+                if bt == "text" and isinstance(blk.get("text"), str) and blk["text"].strip():
+                    lines.append(f"[{role}] {blk['text'].strip()[:text_cap]}")
+                elif bt == "tool_use":
+                    tname = str(blk.get("name") or "")
+                    tin = blk.get("input") if isinstance(blk.get("input"), dict) else {}
+                    lines.append(f"[TOOL_USE {tname}] {_tool_input_summary(tname, tin).replace(chr(10), ' | ')[:400]}")
+                elif bt == "tool_result":
+                    ok_t, segs = _extract_text_segments(blk.get("content"))
+                    if ok_t:
+                        joined = "\n".join(s for _, s in segs)
+                        if joined.strip():
+                            lines.append(f"[TOOL_RESULT] {joined.strip()[:3000]}")
+
+    return "\n".join(lines), latest_goal, touched_files, tail_chain, actual_keep
+
+
+def compact_session(
+    transcript_path: Path,
+    *,
+    keep_recent_turns: int | None = None,
+    budget: float | None = None,
+    query: str = "",
+    drop_history: bool = True,
+    timeout_total_s: float = 45.0,
+) -> dict[str, Any]:
+    """
+    Mode B Instant Sunbeam Compact (~1–3s vs 2–7 min LLM `/compact`):
+      - Always creates a brand-new forked session `<new_uuid>.jsonl` (original untouched!).
+      - Runs Sunbeam `/v1/fold` across the pre-tail transcript (line-boundary chunked if >100k chars
+        so early decisions are never dropped), writes a native `system:compact_boundary` +
+        `user:isCompactSummary` anchor, and chains clean fresh-UUID copies of the preserved recent turns!
+    """
+    path = _validate_transcript_path(transcript_path)
+    orig_sid = path.stem
+    cfg, _ = load_effective_config()
+    eff_keep = int(cfg["compact_keep_recent_turns"] if keep_recent_turns is None else keep_recent_turns)
+    eff_budget = float(cfg["compact_budget"] if budget is None else budget)
+    max_chars = int(cfg["compact_max_chars"])
+    effort = str(cfg["effort"])
+    req_timeout = max(5.0, min(20.0, float(cfg["timeout_ms"]) / 1000.0))
+
+    t_start = time.monotonic()
+    deadline = t_start + max(10.0, float(timeout_total_s))
+    _, rows = _parse_jsonl_strict(path)
+    active_chain, _ = _extract_active_chain(rows)
+    if not active_chain:
+        raise ValueError("Session transcript contains no active conversation turns.")
+
+    pre_tokens = _extract_usage_tokens(rows) or max(1, path.stat().st_size // 4)
+    doc_text, latest_goal, touched_files, tail_chain, actual_keep = _extract_active_transcript_for_compact(
+        rows, active_chain, eff_keep, summary_cap=max(max_chars, 24000)
+    )
+    focus_query = redact_secret_text(
+        f"Preserve all critical code edits, file paths, errors, architectural decisions, "
+        f"and verbatim evidence needed to continue:\n{(query.strip() or latest_goal)[:1000]}"
+    )
+
+    folded_chunks: list[str] = []
+    if doc_text.strip():
+        chunks = _split_lines_into_chunks(doc_text, max_chunk_chars=100_000)
+        # Prioritize most recent chunks if a giant transcript has >6 chunks so newest context is never chopped
+        if len(chunks) > 6:
+            chunks = [chunks[0], *chunks[-5:]]
+        per_chunk_cap = max(1200, (max_chars - 200 * len(chunks)) // max(1, len(chunks)))
+        # Fold newest chunks first so recent context always gets full priority; fail cleanly on timeout
+        folded_by_idx: list[str | None] = [None] * len(chunks)
+        for idx in range(len(chunks) - 1, -1, -1):
+            ch = chunks[idx]
+            rem = deadline - time.monotonic()
+            if rem <= 2.0:
+                raise RuntimeError("Sunbeam compact timed out before folding all transcript chunks.")
+            try:
+                res = call_sunbeam_fold(
+                    base_url=str(cfg["url"]),
+                    document=ch,
+                    query=focus_query,
+                    effort=effort,
+                    budget=eff_budget,
+                    session_id=f"compact-{orig_sid}-{idx}",
+                    timeout_s=min(req_timeout, rem),
+                    api_key=str(cfg.get("api_key") or ""),
+                )
+            except Exception as exc:
+                raise RuntimeError(request_error(exc)) from exc
+            if not isinstance(res, dict):
+                raise RuntimeError("Sunbeam returned an invalid response during compact.")
+            fd = str(res.get("folded_document") or "").strip()
+            if fd and res.get("abstention_tier") != "no_hits":
+                folded_by_idx[idx] = fd[:per_chunk_cap]
+            else:
+                prev_txt, _ = render_low_conf_preview(ch.splitlines(), res, eff_budget)
+                folded_by_idx[idx] = prev_txt[:per_chunk_cap]
+        folded_chunks = [c for c in folded_by_idx if c]
+
+    summary_parts = [
+        "This session was compacted with Sunbeam (verbatim attention-selected evidence).",
+        f"Original full session preserved intact at session ID: {orig_sid}",
+    ]
+    if latest_goal:
+        summary_parts.append(f"\n### Active Goal\n{latest_goal[:1200]}")
+    if touched_files:
+        summary_parts.append(
+            "\n### Modified / Created Files\n" + "\n".join(f"- `{fp}`" for fp in touched_files[:40])
+        )
+    if folded_chunks:
+        evidence = "\n\n---\n\n".join(folded_chunks)
+        if len(evidence) > max_chars:
+            # Keep newest evidence at the tail when trimming
+            evidence = "... [earlier evidence truncated] ...\n" + evidence[-(max_chars - 40) :]
+        summary_parts.append(
+            f"\n### [Sunbeam Verbatim Evidence]\n{evidence}\n[/Sunbeam Verbatim Evidence]"
+        )
+    summary_text = "\n".join(summary_parts)
+
+    # Gather non-sidechain metadata from source session; anchor logicalParentUuid to active leaf
+    meta: dict[str, Any] = {}
+    meta_rows: list[dict[str, Any]] = []
+    last_orig_uuid: str | None = str(rows[active_chain[-1]].get("uuid") or "") or None
+    for r in rows:
+        rtype = r.get("type")
+        if r.get("uuid") and rtype in ("user", "assistant", "system") and not r.get("isSidechain"):
+            for k in ("cwd", "entrypoint", "gitBranch", "slug", "version"):
+                if r.get(k) is not None:
+                    meta[k] = r[k]
+        if rtype in ("mode", "permission-mode", "atis-latch", "tools-used", "cost-state", "ai-title", "custom-title"):
+            meta_rows.append(dict(r))
+
+    new_sid = str(uuid.uuid4())
+    boundary_uuid = str(uuid.uuid4())
+    summary_uuid = str(uuid.uuid4())
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+    out_rows: list[dict[str, Any]] = []
+    if drop_history:
+        latest_by_type: dict[str, dict[str, Any]] = {}
+        for mr in meta_rows:
+            latest_by_type[str(mr.get("type"))] = mr
+        for mr in latest_by_type.values():
+            if "sessionId" in mr:
+                mr["sessionId"] = new_sid
+            if "session_id" in mr:
+                mr["session_id"] = new_sid
+            if mr.get("type") == "ai-title" and isinstance(mr.get("aiTitle"), str):
+                if "Sunbeam" not in mr["aiTitle"]:
+                    mr["aiTitle"] = f"{mr['aiTitle']} · Sunbeam"
+            out_rows.append(mr)
+    else:
+        for r in rows:
+            if str(r.get("type", "")).startswith("api-request") or r.get("type") == "last-prompt":
+                continue
+            rc = dict(r)
+            if "sessionId" in rc:
+                rc["sessionId"] = new_sid
+            if "session_id" in rc:
+                rc["session_id"] = new_sid
+            out_rows.append(rc)
+
+    base_meta = {
+        "isSidechain": False,
+        "cwd": meta.get("cwd", os.getcwd()),
+        "entrypoint": meta.get("entrypoint", "cli"),
+        "gitBranch": meta.get("gitBranch", ""),
+        "slug": meta.get("slug", "sunbeam-compact"),
+        "sessionId": new_sid,
+        "timestamp": now_iso,
+        "userType": "external",
+        "version": meta.get("version", "2.1.356"),
+    }
+
+    tail_chars = 0
+    for r_idx in tail_chain:
+        tail_chars += len(json.dumps(rows[r_idx], ensure_ascii=False))
+    post_tokens = max(200, (len(summary_text) + tail_chars) // 4)
+    elapsed_ms = int(round((time.monotonic() - t_start) * 1000.0))
+
+    boundary = {
+        **base_meta,
+        "type": "system",
+        "subtype": "compact_boundary",
+        "uuid": boundary_uuid,
+        "parentUuid": None,
+        "logicalParentUuid": None if drop_history else last_orig_uuid,
+        "content": "Conversation compacted",
+        "level": "info",
+        "compactMetadata": {
+            "trigger": "manual",
+            "preTokens": pre_tokens,
+            "postTokens": post_tokens,
+            "cumulativeDroppedTokens": max(0, pre_tokens - post_tokens),
+            "durationMs": elapsed_ms,
+            "preCompactDiscoveredTools": [],
+            "preCompactArtifactReadVersions": [],
+            "preCompactOrganizationsCoverStart": False,
+        },
+    }
+    summary_row = {
+        **base_meta,
+        "type": "user",
+        "uuid": summary_uuid,
+        "parentUuid": boundary_uuid,
+        "session_id": new_sid,
+        "isCompactSummary": True,
+        "isVisibleInTranscriptOnly": True,
+        "rowSource": "local",
+        "promptId": str(uuid.uuid4()),
+        "turnPosition": {"promptIndex": 0, "turnIndex": 0},
+        "message": {"role": "user", "content": summary_text},
+    }
+    out_rows.append(boundary)
+    out_rows.append(summary_row)
+
+    # Chain fresh-UUID copies of preserved recent turns (including attachments & non-boundary system rows)
+    prev_uuid = summary_uuid
+    uuid_remap: dict[str, str] = {}
+    for r_idx in tail_chain:
+        r = rows[r_idx]
+        rtype = r.get("type")
+        if r.get("isSidechain"):
+            continue
+        if rtype not in ("user", "assistant", "attachment", "system"):
+            continue
+        if rtype == "system" and r.get("subtype") == "compact_boundary":
+            continue
+        rc = json.loads(json.dumps(r))
+        old_u = str(rc.get("uuid") or "")
+        new_u = str(uuid.uuid4())
+        if old_u:
+            uuid_remap[old_u] = new_u
+        rc["uuid"] = new_u
+        rc["parentUuid"] = prev_uuid
+        if "logicalParentUuid" in rc:
+            lpu = rc.get("logicalParentUuid")
+            rc["logicalParentUuid"] = uuid_remap.get(lpu) if isinstance(lpu, str) else None
+        if "sessionId" in rc:
+            rc["sessionId"] = new_sid
+        if "session_id" in rc:
+            rc["session_id"] = new_sid
+        if isinstance(rc.get("sourceToolAssistantUUID"), str):
+            mapped = uuid_remap.get(rc["sourceToolAssistantUUID"])
+            if mapped:
+                rc["sourceToolAssistantUUID"] = mapped
+            elif drop_history:
+                rc.pop("sourceToolAssistantUUID", None)
+        out_rows.append(rc)
+        prev_uuid = new_u
+
+    out_rows.append(
+        {
+            "type": "last-prompt",
+            "leafUuid": prev_uuid,
+            "sessionId": new_sid,
+            "lastPrompt": (latest_goal or "Sunbeam compact")[:500],
+        }
+    )
+
+    fork_path = path.parent / f"{new_sid}.jsonl"
+    _write_jsonl_atomic(fork_path, [json.dumps(r, ensure_ascii=False, separators=(",", ":")) for r in out_rows])
+
+    est_saved = max(0, pre_tokens - post_tokens)
+    record_stat(
+        {
+            "ts": round(time.time(), 1),
+            "event": "sunbeam_compact",
+            "pre_tokens": pre_tokens,
+            "post_tokens": post_tokens,
+            "est_tokens_saved": est_saved,
+            "latency_ms": float(elapsed_ms),
+        }
+    )
+    return {
+        "ok": True,
+        "mode": "compact",
+        "session_id": orig_sid,
+        "new_session_id": new_sid,
+        "fork_path": str(fork_path),
+        "pre_tokens": pre_tokens,
+        "post_tokens": post_tokens,
+        "est_tokens_saved": est_saved,
+        "preserved_turns": actual_keep,
+        "touched_files": len(touched_files),
+        "elapsed_ms": elapsed_ms,
+        "resume_cmd": f"claude --resume {new_sid}",
+    }
+
+
+def list_backups() -> list[dict[str, Any]]:
+    if not BACKUP_DIR.is_dir() or BACKUP_DIR.is_symlink():
+        return []
+    items: list[dict[str, Any]] = []
+    for d in BACKUP_DIR.iterdir():
+        if d.is_symlink() or not d.is_dir():
+            continue
+        raw = read_secure(d / "manifest.json", max_bytes=64 * 1024)
+        if not raw:
+            continue
+        try:
+            m = json.loads(raw)
+            if isinstance(m, dict):
+                items.append(m)
+        except Exception:
+            pass
+    items.sort(key=lambda x: int(x.get("ts") or 0), reverse=True)
+    return items
+
+
+def restore_session(session_id: str, *, force: bool = False) -> dict[str, Any]:
+    """Restores an in-place shaken session from its SHA-256-verified `.jsonl.gz` backup."""
+    if not _is_valid_uuid(session_id):
+        raise ValueError("Specify a valid 36-character session UUID to restore.")
+    sdir = BACKUP_DIR / session_hash(session_id)
+    raw_manifest = read_secure(sdir / "manifest.json", max_bytes=64 * 1024)
+    if not raw_manifest:
+        raise FileNotFoundError(f"No Sunbeam backup found for session {session_id}.")
+    manifest = json.loads(raw_manifest)
+    if not isinstance(manifest, dict):
+        raise RuntimeError("Backup manifest is malformed.")
+    if manifest.get("session_id") != session_id:
+        raise RuntimeError("Backup manifest session ID mismatch.")
+    bak_name = str(manifest.get("backup_file") or "")
+    if not bak_name or Path(bak_name).name != bak_name or not bak_name.endswith(".jsonl.gz"):
+        raise RuntimeError("Backup manifest contains an invalid backup filename.")
+    gz_path = (sdir / bak_name).resolve()
+    if gz_path.parent != sdir.resolve():
+        raise RuntimeError("Backup path escapes session backup directory.")
+
+    lock_fd = _acquire_session_lock(session_id)
+    if lock_fd is None:
+        raise RuntimeError("Session is currently locked by an active Sunbeam operation.")
+    try:
+        target = _validate_transcript_path(Path(str(manifest.get("original_path") or "")))
+        if target.stem != session_id:
+            raise RuntimeError("Backup target filename does not match requested session ID.")
+        if not force and (time.time() - os.lstat(target).st_mtime) < 30.0:
+            raise RuntimeError("Session was modified <30s ago (looks active). Close Claude Code first or pass --force.")
+
+        expected_size = int(manifest.get("bytes_before") or 0)
+        max_uncompressed = min(max(expected_size, 0) + 4096, _MAX_TRANSCRIPT_BYTES)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(gz_path), flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise RuntimeError("Backup file is not a regular file.")
+            if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                raise RuntimeError("Backup file is not owned by the current user.")
+            with os.fdopen(fd, "rb") as raw_f:
+                fd = -1
+                with gzip.GzipFile(fileobj=raw_f, mode="rb") as gz:
+                    orig_bytes = gz.read(max_uncompressed + 1)
+            if len(orig_bytes) > max_uncompressed:
+                raise RuntimeError("Backup exceeded expected uncompressed size limit.")
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+        actual_sha = hashlib.sha256(orig_bytes).hexdigest()
+        if actual_sha != manifest.get("sha256_orig"):
+            raise RuntimeError("Backup SHA-256 verification failed; refusing to restore.")
+        lines = orig_bytes.decode("utf-8").splitlines()
+        for ln in lines:
+            if ln.strip():
+                json.loads(ln)
+        _write_jsonl_atomic(target, lines)
+        return {
+            "ok": True,
+            "session_id": session_id,
+            "restored_path": str(target),
+            "bytes": len(orig_bytes),
+        }
+    finally:
+        _release_session_lock(lock_fd)
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _run_detached_exit_worker(args: argparse.Namespace) -> int:
+    """Background worker spawned by `SessionEnd` — waits for verified Claude PID exit, then shakes in-place."""
+    reason = str(args.reason or "").strip().lower()
+    if reason not in _TRUE_EXIT_REASONS:
+        return 0
+    wait_pid = int(args.wait_pid or 0)
+    if wait_pid <= 1:
+        return 0
+    tp = Path(args.transcript)
+    if not tp.is_file() or tp.is_symlink():
+        return 0
+
+    deadline = time.monotonic() + 30.0
+    while _pid_alive(wait_pid) and time.monotonic() < deadline:
+        time.sleep(0.5)
+    if _pid_alive(wait_pid):
+        return 0
+
+    # Settle window + validated idle mtime check to prevent racing a rapid resume
+    time.sleep(2.0)
+    try:
+        validated_tp = _validate_transcript_path(tp)
+        if (time.time() - os.lstat(validated_tp).st_mtime) < 2.0:
+            return 0
+        res = shake_session(validated_tp, mode="in_place", timeout_total_s=25.0)
+        if res.get("ok") and int(res.get("folded_blocks") or 0) > 0 and args.cwd:
+            write_secure(
+                STATE_DIR / f"last_shake_{cwd_hash(args.cwd)}.json",
+                json.dumps(
+                    {
+                        "session_id": res["session_id"],
+                        "mode": "in_place",
+                        "folded_blocks": res["folded_blocks"],
+                        "est_tokens_saved": res["est_tokens_saved"],
+                        "ts": time.time(),
+                    }
+                ),
+            )
+    except Exception:
+        return 0
+    return 0
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description="Sunbeam Transcript Shake & Instant Compact")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    ew = sub.add_parser("exit-worker")
+    ew.add_argument("--transcript", required=True)
+    ew.add_argument("--wait-pid", type=int, default=0)
+    ew.add_argument("--reason", default="")
+    ew.add_argument("--cwd", default="")
+
+    sh = sub.add_parser("shake")
+    sh.add_argument("session", nargs="?", default="")
+    sh.add_argument("--mode", choices=["estimate", "fork", "in_place"], default="fork")
+    sh.add_argument("--keep-turns", type=int, default=None)
+    sh.add_argument("--budget", type=float, default=None)
+    sh.add_argument("--query", default="")
+
+    cp = sub.add_parser("compact")
+    cp.add_argument("session", nargs="?", default="")
+    cp.add_argument("--keep-turns", type=int, default=None)
+    cp.add_argument("--budget", type=float, default=None)
+    cp.add_argument("--query", default="")
+    cp.add_argument("--keep-history", action="store_true")
+
+    args = p.parse_args()
+    if args.cmd == "exit-worker":
+        return _run_detached_exit_worker(args)
+    if args.cmd == "shake":
+        tp = resolve_transcript_path(args.session)
+        print(
+            json.dumps(
+                shake_session(
+                    tp,
+                    mode=args.mode,
+                    keep_recent_turns=args.keep_turns,
+                    budget=args.budget,
+                    query=args.query,
+                ),
+                indent=2,
+            )
+        )
+        return 0
+    if args.cmd == "compact":
+        tp = resolve_transcript_path(args.session)
+        print(
+            json.dumps(
+                compact_session(
+                    tp,
+                    keep_recent_turns=args.keep_turns,
+                    budget=args.budget,
+                    query=args.query,
+                    drop_history=not args.keep_history,
+                ),
+                indent=2,
+            )
+        )
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

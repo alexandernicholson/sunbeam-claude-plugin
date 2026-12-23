@@ -1,10 +1,10 @@
 ---
-description: View or configure Sunbeam presets, server URL, context thresholds, and compaction anchor
+description: View or configure Sunbeam presets, server URL, folding tools, exit auto-shake, and compaction settings
 argument-hint: "[show | preset <balanced|aggressive|light|compaction-only> | set <key> <value> | on | off | reset]"
 allowed-tools: Bash
 ---
 
-Run `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/sunbeam_cli.py" config` with the user's arguments below.
+Run `PYTHONSAFEPATH=1 python3 "${CLAUDE_PLUGIN_ROOT}/scripts/sunbeam_cli.py" config` with the user's arguments below.
 
 Safety rules:
 - Parse the user's arguments into discrete tokens and pass each token **individually single-quoted** (never pass unquoted shell metacharacters like `;`, `&`, `|`, `$(...)`, or backticks).

@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "sunbeam": {
+      "command": "python3",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/sunbeam_mcp.py"],
+      "env": {
+        "PYTHONSAFEPATH": "1"
+      }
+    }
+  }
+}

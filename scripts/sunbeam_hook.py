@@ -2,80 +2,76 @@
 """
 Sunbeam Context-Folding Hooks for Claude Code (zero external dependencies — pure Python 3 stdlib).
 
-Highest-ROI lifecycle hooks (all configurable via `/sunbeam:config` or `SUNBEAM_*` env vars):
+Lifecycle hooks (all configurable via `/sunbeam:config` or `SUNBEAM_*` env vars):
   1. `UserPromptSubmit` (`prompt`)
-     Captures the latest user intent per `session_id` in a per-user 0700 state directory.
-  2. `PostToolUse` (`post-tool` on `Bash|Read|Grep`)
+     Captures the latest user intent per `session_id` and bridges `(cwd -> session_id, transcript_path)`
+     so Sunbeam MCP tools share the exact same Prefix-KV cache namespace.
+  2. `PostToolUse` (`post-tool` on `Bash|Read|Grep|WebFetch|mcp__.*`)
      Context-aware & adaptive folding via `POST /v1/fold`:
-       - Measures active context tokens from `transcript_path` (latest assistant `message.usage`,
-         falling back to file size only if absent — accurate across `/compact` & base64 images!).
+       - Strictly excludes Sunbeam's own MCP tools (`mcp__sunbeam__*`, `mcp__plugin_sunbeam_*`).
+       - Measures active context tokens from `transcript_path` (latest assistant `message.usage`).
+       - Enriches the folding query with live-turn assistant intent from the tail of `transcript_path`
+         (strictly bounded to the current human turn).
        - Tightens budget & min_lines automatically once context crosses `high_context_tokens`.
-       - Folds `Bash` `stdout` and `stderr` independently, preserves `Read`/`Grep` schemas,
-         bypasses explicit `Read(offset, limit)` zoom-ins, and preserves 100% prompt-cache hits.
+       - Folds `Bash` `stdout`/`stderr` independently, preserves `Read`/`Grep`/`WebFetch`/`MCP`
+         schemas, bypasses explicit `Read(offset, limit)` zoom-ins, and preserves 100% prompt-cache hits.
   3. `PreCompact` (`pre-compact`) + `SessionStart[compact]` (`post-compact`)
      Sunbeam Compaction Anchor: tail-reads the transcript right before compaction, folds verbatim
      high-signal evidence lines via Sunbeam `/v1/fold`, and re-injects them right after compaction.
   4. `SessionEnd` (`session-end`)
-     Cleans up per-session temporary state files cleanly.
+     Cleans up temporary per-session state and — when `shake_on_exit` is enabled, `reason` is an
+     allowlisted exit reason, and active context exceeds `shake_min_context_tokens` — spawns a
+     detached `sunbeam_shake.py exit-worker` targeting the verified ancestor Claude Code PID.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import os
-import re
-import shlex
-import stat
+import subprocess
 import sys
-import tempfile
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any
 
-from sunbeam_config import load_effective_config, normalize_base_url, request_headers
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
 
-CACHE_DIR = Path.home() / ".cache" / "sunbeam-claude-plugin"
-STATE_DIR = CACHE_DIR / "state"
-STATS_FILE = CACHE_DIR / "stats.jsonl"
+import sunbeam_client  # noqa: E402
+from sunbeam_client import (  # noqa: E402
+    _HTTP_OPENER,
+    CACHE_DIR,
+    MAX_FOLD_RESP_BYTES,
+    STATE_DIR,
+    STATS_FILE,
+    STATS_KEEP_LINES,
+    STATS_MAX_LINES,
+    call_sunbeam_fold,
+    ensure_secure_dir,
+    is_already_folded,
+    is_bash_file_view,
+    read_secure,
+    record_stat,
+    redact_secret_text,
+    render_low_conf_preview,
+    request_error,
+    safe_input_summary,
+    sanitize_url_for_query,
+    save_cwd_session,
+    session_hash,
+    tail_lines,
+    write_secure,
+)
+from sunbeam_config import load_effective_config  # noqa: E402
 
-MAX_FOLD_RESP_BYTES = 4 * 1024 * 1024
 MAX_TRANSCRIPT_TAIL_BYTES = 4 * 1024 * 1024
 MAX_USAGE_TAIL_BYTES = 256 * 1024
+MAX_LIVE_TURN_TAIL_BYTES = 64 * 1024
 ANCHOR_TTL_SECS = 900  # 15 minutes
-STATS_MAX_LINES = 2500
-STATS_KEEP_LINES = 2000
 
-
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Prevents cross-origin 3xx redirects from leaking Authorization / x-session-id headers."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise urllib.error.HTTPError(req.full_url, code, f"Redirect blocked ({msg})", headers, fp)
-
-
-_HTTP_OPENER = urllib.request.build_opener(_NoRedirectHandler())
-
-
-def request_error(exc: Exception) -> str:
-    """Fixed diagnostics: never render remote bodies, reason phrases, URLs or credentials."""
-    if isinstance(exc, urllib.error.HTTPError):
-        code = exc.code
-        # Older Python releases skip the response wrapper when there is no body.
-        if exc.fp is not None:
-            exc.close()
-        errors = {
-            401: "HTTP 401: Check SUNBEAM_API_KEY or the saved API key.",
-            403: "HTTP 403: Ask your administrator to grant Sunbeam access.",
-            404: "HTTP 404: Check SUNBEAM_URL and its endpoint prefix.",
-            405: "HTTP 405: Check SUNBEAM_URL points to the Sunbeam endpoint.",
-            429: "HTTP 429: Rate limit reached. Wait before trying again.",
-        }
-        if 300 <= code < 400:
-            return "Redirect blocked. Set SUNBEAM_URL to the final endpoint directly."
-        return errors.get(code, "Sunbeam request failed. Check the endpoint and server availability.")
-    return "Sunbeam request failed. Check SUNBEAM_URL, credentials, and network connectivity."
+_SUNBEAM_SELF_MCP_PREFIXES = ("mcp__sunbeam__", "mcp__plugin_sunbeam_")
+_TRUE_EXIT_REASONS = frozenset({"prompt_input_exit", "logout", "sigint", "sigterm", "eof"})
+MAX_STDIN_EVENT_BYTES = 16 * 1024 * 1024
 
 
 def _debug(cfg: dict[str, Any], msg: str) -> None:
@@ -84,26 +80,11 @@ def _debug(cfg: dict[str, Any], msg: str) -> None:
 
 
 def _session_hash(session_id: str) -> str:
-    return hashlib.sha256((session_id or "default").encode("utf-8", errors="ignore")).hexdigest()[:24]
+    return session_hash(session_id)
 
 
 def _ensure_secure_dir(path: Path) -> bool:
-    """Ensures `path` is a real directory owned by the current user with `0700` permissions."""
-    try:
-        path.mkdir(parents=True, exist_ok=True, mode=0o700)
-        st = os.lstat(path)
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-            return False
-        if hasattr(os, "getuid") and st.st_uid != os.getuid():
-            return False
-        if (st.st_mode & 0o077) != 0:
-            os.chmod(path, 0o700)
-            st = os.lstat(path)
-            if (st.st_mode & 0o077) != 0:
-                return False
-        return True
-    except OSError:
-        return False
+    return ensure_secure_dir(path)
 
 
 def _session_state_path(session_id: str) -> Path:
@@ -115,53 +96,11 @@ def _compact_anchor_path(session_id: str) -> Path:
 
 
 def _write_secure(path: Path, text: str) -> bool:
-    if not _ensure_secure_dir(path.parent):
-        return False
-    tmp: Path | None = None
-    try:
-        fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-")
-        tmp = Path(tmp_name)
-        os.chmod(tmp, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
-        os.replace(tmp, path)
-        return True
-    except OSError:
-        if tmp is not None:
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
-        return False
+    return write_secure(path, text)
 
 
 def _read_secure(path: Path, max_age_s: float | None = None) -> str | None:
-    if not _ensure_secure_dir(path.parent):
-        return None
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(str(path), flags)
-    except OSError:
-        return None
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return None
-        if hasattr(os, "getuid") and st.st_uid != os.getuid():
-            return None
-        if max_age_s is not None and (time.time() - st.st_mtime) > max_age_s:
-            return None
-        with os.fdopen(fd, "r", encoding="utf-8", errors="ignore") as f:
-            fd = -1
-            return f.read()
-    except (OSError, UnicodeDecodeError):
-        return None
-    finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+    return read_secure(path, max_age_s=max_age_s)
 
 
 def _save_session_prompt(session_id: str, prompt: str) -> None:
@@ -185,42 +124,19 @@ def _load_session_prompt(session_id: str) -> str:
 
 
 def _record_stat(rec: dict[str, Any]) -> None:
-    try:
-        if not _ensure_secure_dir(CACHE_DIR):
-            return
-        fd = os.open(str(STATS_FILE), os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        try:
-            os.write(fd, (json.dumps(rec) + "\n").encode("utf-8"))
-        finally:
-            os.close(fd)
-        # Lightweight rotation so stats.jsonl stays bounded
-        try:
-            if STATS_FILE.stat().st_size > 400_000:
-                lines = STATS_FILE.read_text(encoding="utf-8", errors="ignore").splitlines()
-                if len(lines) > STATS_MAX_LINES:
-                    _write_secure(STATS_FILE, "\n".join(lines[-STATS_KEEP_LINES:]) + "\n")
-        except OSError:
-            pass
-    except OSError:
-        pass
+    record_stat(rec, stats_file=STATS_FILE)
 
 
 def _tail_lines(path: Path, max_bytes: int) -> list[str]:
-    """Reads up to the last `max_bytes` of a file in binary mode without loading giant transcripts."""
-    try:
-        sz = path.stat().st_size
-        with path.open("rb") as f:
-            if sz > max_bytes:
-                f.seek(sz - max_bytes)
-                raw = f.read(max_bytes)
-                nl = raw.find(b"\n")
-                if nl != -1:
-                    raw = raw[nl + 1 :]
-            else:
-                raw = f.read()
-        return raw.decode("utf-8", errors="ignore").splitlines()
-    except OSError:
-        return []
+    return tail_lines(path, max_bytes)
+
+
+def _is_bash_file_view(cmd: str) -> bool:
+    return is_bash_file_view(cmd)
+
+
+def _render_low_conf_preview(lines: list[str], res: dict[str, Any], budget: float) -> tuple[str, int]:
+    return render_low_conf_preview(lines, res, budget)
 
 
 def estimate_context_tokens(event: dict[str, Any]) -> int:
@@ -250,12 +166,15 @@ def estimate_context_tokens(event: dict[str, Any]) -> int:
         msg = obj.get("message") if isinstance(obj.get("message"), dict) else obj
         usage = msg.get("usage")
         if isinstance(usage, dict):
-            tot = (
-                int(usage.get("input_tokens") or 0)
-                + int(usage.get("cache_creation_input_tokens") or 0)
-                + int(usage.get("cache_read_input_tokens") or 0)
-                + int(usage.get("output_tokens") or 0)
-            )
+            try:
+                tot = (
+                    int(usage.get("input_tokens") or 0)
+                    + int(usage.get("cache_creation_input_tokens") or 0)
+                    + int(usage.get("cache_read_input_tokens") or 0)
+                    + int(usage.get("output_tokens") or 0)
+                )
+            except (TypeError, ValueError):
+                continue
             if tot > 0:
                 return tot
 
@@ -265,119 +184,89 @@ def estimate_context_tokens(event: dict[str, Any]) -> int:
         return 0
 
 
-_FILE_VIEW_CMDS = frozenset({"cat", "nl", "bat", "batcat", "head", "tail", "less", "more"})
-_SHELL_META_RE = re.compile(r"[|;&><`]|(?:\$\()")
-
-
-def _is_bash_file_view(cmd: str) -> bool:
-    """Returns True when a Bash command is simply viewing a file (e.g. `cat CMakeLists.txt`)."""
-    s = (cmd or "").strip()
-    if not s or _SHELL_META_RE.search(s):
-        return False
-    try:
-        toks = shlex.split(s)
-    except ValueError:
-        toks = s.split()
-    if len(toks) < 2:
-        return False
-    exe = os.path.basename(toks[0])
-    if exe in _FILE_VIEW_CMDS:
-        return True
-    if exe == "sed" and any(t == "-n" or (t.startswith("-") and "n" in t[1:] and not t.startswith("--")) for t in toks[1:]):
-        return True
-    return False
-
-
-def _render_low_conf_preview(lines: list[str], res: dict[str, Any], budget: float) -> tuple[str, int]:
+def extract_live_turn_context(transcript_path: str) -> tuple[str, str]:
     """
-    Renders a compact structural preview when Sunbeam returns `no_hits` on an explicit file view
-    (`Read` or `Bash(cat ...)`), preventing wasted retry turns while still compressing ~85%+.
+    Fast tail-scan (last 64 KiB) of `transcript_path` returning `(recent_assistant_intent, fallback_user_prompt)`.
+    Stops scanning immediately upon hitting the latest real human prompt so stale assistant text
+    from an earlier turn is NEVER mixed into the current turn's query!
     """
-    n_lines = len(lines)
-    k = max(12, min(45, int(round(n_lines * min(max(budget, 0.08), 0.15)))))
-    if k >= n_lines:
-        return "\n".join(lines), n_lines
+    if not transcript_path:
+        return "", ""
+    p = Path(transcript_path)
+    if not p.is_file():
+        return "", ""
 
-    kept: set[int] = set(range(min(4, n_lines)))
-    kept.update(range(max(0, n_lines - 3), n_lines))
+    recent_assistant = ""
+    recent_user = ""
+    for ln in reversed(_tail_lines(p, MAX_LIVE_TURN_TAIL_BYTES)):
+        if not ln.strip():
+            continue
+        try:
+            obj = json.loads(ln)
+        except Exception:
+            continue
+        if not isinstance(obj, dict) or obj.get("isMeta") or obj.get("isSidechain"):
+            continue
+        msg = obj.get("message") if isinstance(obj.get("message"), dict) else obj
+        role = str(msg.get("role") or obj.get("type") or "").lower()
+        content = msg.get("content")
 
-    raw_scores = res.get("scores")
-    ranked: list[int] = []
-    if isinstance(raw_scores, list) and raw_scores:
-        scored_rows: list[tuple[float, float, int]] = []
-        for entry in raw_scores:
-            if not isinstance(entry, dict):
-                continue
-            ln = entry.get("line")
-            if not isinstance(ln, int) or not (0 <= ln < n_lines):
-                continue
-            ev = float(entry.get("evidence_prob") or 0.0)
-            dep = float(entry.get("dependency_prob") or 0.0)
-            sc = float(entry.get("score") or -10.0)
-            scored_rows.append((max(ev, dep), sc, ln))
-        scored_rows.sort(key=lambda r: (-r[0], -r[1], r[2]))
-        ranked = [r[2] for r in scored_rows]
+        if role == "assistant" and not recent_assistant:
+            parts: list[str] = []
+            if isinstance(content, str):
+                parts.append(content.strip())
+            elif isinstance(content, list):
+                for item in content:
+                    if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
+                        t = item["text"].strip()
+                        if t:
+                            parts.append(t)
+            joined = "\n".join(parts).strip()
+            if joined:
+                recent_assistant = joined[-400:]
 
-    if not ranked:
-        ev_probs = res.get("evidence_probs")
-        dep_probs = res.get("dependency_probs")
-        if isinstance(ev_probs, list) and len(ev_probs) == n_lines:
-            scored_rows = [
-                (
-                    max(
-                        float(ev_probs[i] or 0.0),
-                        float(dep_probs[i] or 0.0) if isinstance(dep_probs, list) and i < len(dep_probs) else 0.0,
-                    ),
-                    0.0,
-                    i,
-                )
-                for i in range(n_lines)
-            ]
-            scored_rows.sort(key=lambda r: (-r[0], r[2]))
-            ranked = [r[2] for r in scored_rows]
+        elif role == "user" and not obj.get("isCompactSummary"):
+            has_tr = isinstance(content, list) and any(
+                isinstance(it, dict) and it.get("type") == "tool_result" for it in content
+            )
+            if not has_tr:
+                text = ""
+                if isinstance(content, str):
+                    text = content.strip()
+                elif isinstance(content, list):
+                    text = "\n".join(
+                        str(it.get("text") or "").strip()
+                        for it in content
+                        if isinstance(it, dict) and it.get("type") == "text"
+                    ).strip()
+                if text and not text.startswith(("<system-reminder>", "<local-command-", "<command-name>")):
+                    recent_user = text[:1000]
+                    # Stop at the current human turn boundary so prior-turn assistant text never leaks in!
+                    break
 
-    if ranked:
-        for ln in ranked:
-            if len(kept) >= k:
-                break
-            if lines[ln].strip():
-                kept.add(ln)
-    else:
-        # Evenly spaced fallback if server omitted per-line scores
-        rem = max(1, k - len(kept))
-        step = max(1, n_lines // (rem + 1))
-        for idx in range(step, n_lines, step):
-            if len(kept) >= k:
-                break
-            kept.add(idx)
-
-    sorted_kept = sorted(kept)
-    out: list[str] = []
-    prev = -1
-    for ln in sorted_kept:
-        gap = ln - prev - 1
-        if gap > 0:
-            out.append(f"... [{gap} lines omitted] ...")
-        out.append(lines[ln])
-        prev = ln
-    tail_gap = n_lines - 1 - prev
-    if tail_gap > 0:
-        out.append(f"... [{tail_gap} lines omitted] ...")
-    return "\n".join(out), len(sorted_kept)
+    return recent_assistant, recent_user
 
 
-def build_query(tool_name: str, tool_input: dict[str, Any], user_prompt: str) -> str:
+def build_query(
+    tool_name: str,
+    tool_input: dict[str, Any],
+    user_prompt: str,
+    assistant_intent: str = "",
+) -> str:
     parts: list[str] = []
     if user_prompt:
-        parts.append(user_prompt[:1200])
+        parts.append(redact_secret_text(user_prompt)[:1000])
+    if assistant_intent:
+        parts.append(f"Current step: {redact_secret_text(assistant_intent)[:400]}")
+
     if tool_name == "Bash":
-        cmd = str(tool_input.get("command") or "").strip()
-        desc = str(tool_input.get("description") or "").strip()
+        cmd = redact_secret_text(str(tool_input.get("command") or "").strip())
+        desc = redact_secret_text(str(tool_input.get("description") or "").strip())
         if desc:
             parts.append(f"Command purpose: {desc[:300]}")
         if cmd:
             parts.append(f"Command: {cmd[:400]}")
-        if _is_bash_file_view(cmd):
+        if _is_bash_file_view(str(tool_input.get("command") or "")):
             parts.append("Find the core definitions, build targets, configuration, entrypoints, and logic in this file.")
         elif not parts:
             parts.append("Find errors, failures, warnings, stack traces, and key results in this command output.")
@@ -388,7 +277,7 @@ def build_query(tool_name: str, tool_input: dict[str, Any], user_prompt: str) ->
         if not user_prompt or len(user_prompt.strip()) < 40:
             parts.append("Find the core definitions, build targets, configuration, entrypoints, and logic in this file.")
     elif tool_name == "Grep":
-        pat = str(tool_input.get("pattern") or "").strip()
+        pat = redact_secret_text(str(tool_input.get("pattern") or "").strip())
         path = str(tool_input.get("path") or "").strip()
         if pat:
             parts.append(f"Search pattern: {pat[:200]}")
@@ -396,45 +285,23 @@ def build_query(tool_name: str, tool_input: dict[str, Any], user_prompt: str) ->
             parts.append(f"Path: {path[:200]}")
         if not parts:
             parts.append("Find the most relevant matching code definitions and call sites.")
-    return "\n".join(parts).strip() or "Find all relevant lines."
-
-
-def call_sunbeam_fold(
-    base_url: str,
-    document: str,
-    query: str,
-    effort: str,
-    budget: float,
-    session_id: str,
-    timeout_s: float,
-    api_key: str = "",
-) -> dict[str, Any]:
-    root = normalize_base_url(base_url)
-    headers = request_headers(root, api_key)
-    url = f"{root}/v1/fold"
-    payload = {
-        "document": document,
-        "query": query,
-        "effort": effort,
-        "budget": budget,
-        "include_dependencies": True,
-        "session_id": session_id or None,
-    }
-    headers["Content-Type"] = "application/json"
-    if session_id:
-        headers["x-session-id"] = session_id
-
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
-    with _HTTP_OPENER.open(req, timeout=timeout_s) as resp:
-        raw = resp.read(MAX_FOLD_RESP_BYTES + 1)
-        if len(raw) > MAX_FOLD_RESP_BYTES:
-            raise ValueError("Sunbeam response exceeded 4 MiB safety cap")
-        return json.loads(raw.decode("utf-8"))
+    elif tool_name == "WebFetch":
+        url = sanitize_url_for_query(str(tool_input.get("url") or ""))
+        prompt = redact_secret_text(str(tool_input.get("prompt") or "").strip())
+        if url:
+            parts.append(f"URL: {url}")
+        if prompt:
+            parts.append(f"Page focus: {prompt[:400]}")
+        if not parts:
+            parts.append("Extract the primary technical documentation, code examples, API signatures, and key facts.")
+    elif tool_name.startswith("mcp__"):
+        parts.append(f"MCP tool: {tool_name}")
+        summary = safe_input_summary(tool_input)
+        if summary:
+            parts.append(f"Arguments: {summary}")
+        if len(parts) == 1:
+            parts.append("Extract the most relevant records, fields, code snippets, and errors from this tool response.")
+    return "\n".join(parts).strip()[:1800] or "Find all relevant lines."
 
 
 def extract_transcript_lines(transcript_path: str, max_chars: int = 120_000) -> tuple[str, str]:
@@ -484,7 +351,7 @@ def extract_transcript_lines(transcript_path: str, max_chars: int = 120_000) -> 
                     tname = item.get("name", "tool")
                     targs = item.get("input")
                     if isinstance(targs, dict):
-                        summary = ", ".join(f"{k}={str(v)[:120]}" for k, v in list(targs.items())[:4])
+                        summary = safe_input_summary(targs, max_items=4)
                         tool_parts.append(f"[Tool {tname}: {summary}]")
                 elif itype == "tool_result":
                     has_tool_result = True
@@ -532,6 +399,8 @@ def _fold_single_stream(
     allow_empty_abstention: bool = True,
 ) -> tuple[str, int] | None:
     """Folds one text stream if >= `min_lines` and folding strictly shrinks it. Returns `(folded_text, n_kept)`."""
+    if is_already_folded(raw_text):
+        return None
     lines = raw_text.splitlines()
     n_lines = len(lines)
     if n_lines < min_lines:
@@ -566,8 +435,6 @@ def _fold_single_stream(
     pressure_tag = " · adaptive" if pressure_mode else ""
 
     if (tier == "no_hits" or n_kept == 0) and not allow_empty_abstention:
-        # Explicit file read (`Read` or `Bash(cat ...)`): return compact top-scored preview
-        # instead of wiping all lines to 0/N (which triggers wasted retry turns!).
         folded, n_kept = _render_low_conf_preview(lines, res, budget)
         tier = "preview"
 
@@ -612,10 +479,53 @@ def _fold_single_stream(
     return folded_text, len(folded_text.splitlines())
 
 
+def _is_tool_enabled(tool_name: str, allowed_tools: list[str]) -> bool:
+    if not tool_name or tool_name.startswith(_SUNBEAM_SELF_MCP_PREFIXES):
+        return False
+    if tool_name in allowed_tools:
+        return True
+    if tool_name.startswith("mcp__") and "MCP" in allowed_tools:
+        return True
+    return False
+
+
+def _fold_mcp_content_list(
+    blocks: list[Any],
+    cfg: dict[str, Any],
+    tool_name: str,
+    query: str,
+    budget: float,
+    min_lines: int,
+    pressure_mode: bool,
+    session_id: str,
+) -> tuple[list[Any], bool]:
+    """Folds only `type=='text'` items in an MCP content list, leaving binary/image/resource items untouched."""
+    out_blocks: list[Any] = []
+    changed = False
+    for blk in blocks:
+        if isinstance(blk, dict) and blk.get("type") == "text" and isinstance(blk.get("text"), str):
+            r = _fold_single_stream(
+                cfg, tool_name, blk["text"], query, budget, min_lines, pressure_mode, session_id,
+                allow_empty_abstention=False,
+            )
+            if r is not None:
+                bcopy = dict(blk)
+                bcopy["text"] = r[0]
+                out_blocks.append(bcopy)
+                changed = True
+                continue
+        out_blocks.append(blk)
+    return out_blocks, changed
+
+
 def handle_prompt(event: dict[str, Any]) -> None:
     session_id = str(event.get("session_id") or "")
     prompt = str(event.get("prompt") or "")
     _save_session_prompt(session_id, prompt)
+    cwd = str(event.get("cwd") or "")
+    tp = str(event.get("transcript_path") or "")
+    if cwd and session_id:
+        save_cwd_session(cwd, session_id, tp, state_dir=STATE_DIR)
 
 
 def handle_post_tool(event: dict[str, Any]) -> dict[str, Any] | None:
@@ -625,8 +535,14 @@ def handle_post_tool(event: dict[str, Any]) -> dict[str, Any] | None:
 
     tool_name = str(event.get("tool_name") or "")
     allowed_tools = cfg.get("tools") or []
-    if not isinstance(allowed_tools, list) or tool_name not in allowed_tools:
+    if not isinstance(allowed_tools, list) or not _is_tool_enabled(tool_name, allowed_tools):
         return None
+
+    session_id = str(event.get("session_id") or "")
+    cwd = str(event.get("cwd") or "")
+    tp = str(event.get("transcript_path") or "")
+    if cwd and session_id:
+        save_cwd_session(cwd, session_id, tp, state_dir=STATE_DIR)
 
     tool_input = event.get("tool_input") if isinstance(event.get("tool_input"), dict) else {}
     tool_response = event.get("tool_response")
@@ -642,7 +558,6 @@ def handle_post_tool(event: dict[str, Any]) -> dict[str, Any] | None:
     min_lines = int(cfg["high_context_min_lines"] if pressure_mode else cfg["min_lines"])
     budget = float(cfg["high_context_budget"] if pressure_mode else cfg["budget"])
 
-    # Bypass explicit Read(offset, limit) zoom-ins so Claude can always inspect omitted ranges cleanly!
     if tool_name == "Read":
         req_limit = tool_input.get("limit")
         req_offset = tool_input.get("offset")
@@ -652,15 +567,18 @@ def handle_post_tool(event: dict[str, Any]) -> dict[str, Any] | None:
             _debug(cfg, f"skip explicit Read zoom-in (offset={req_offset}, limit={req_limit})")
             return None
 
-    session_id = str(event.get("session_id") or "")
     user_prompt = _load_session_prompt(session_id)
-    query = build_query(tool_name, tool_input, user_prompt)
-    is_file_view = tool_name == "Read" or (
-        tool_name == "Bash" and _is_bash_file_view(str(tool_input.get("command") or ""))
+    assistant_intent, fallback_user = extract_live_turn_context(tp)
+    if not user_prompt and fallback_user:
+        user_prompt = fallback_user
+    query = build_query(tool_name, tool_input, user_prompt, assistant_intent=assistant_intent)
+    is_file_view = (
+        tool_name in ("Read", "WebFetch")
+        or tool_name.startswith("mcp__")
+        or (tool_name == "Bash" and _is_bash_file_view(str(tool_input.get("command") or "")))
     )
     allow_empty_abstention = not is_file_view
 
-    # String tool_response
     if isinstance(tool_response, str):
         r = _fold_single_stream(
             cfg, tool_name, tool_response, query, budget, min_lines, pressure_mode, session_id,
@@ -670,6 +588,14 @@ def handle_post_tool(event: dict[str, Any]) -> dict[str, Any] | None:
             return None
         return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "updatedToolOutput": r[0]}}
 
+    if isinstance(tool_response, list) and tool_name.startswith("mcp__"):
+        out_blocks, changed = _fold_mcp_content_list(
+            tool_response, cfg, tool_name, query, budget, min_lines, pressure_mode, session_id
+        )
+        if not changed:
+            return None
+        return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "updatedToolOutput": out_blocks}}
+
     if not isinstance(tool_response, dict):
         return None
 
@@ -677,7 +603,6 @@ def handle_post_tool(event: dict[str, Any]) -> dict[str, Any] | None:
     changed = False
 
     if tool_name == "Bash":
-        # Fold stdout AND stderr independently so a 1-line stdout never masks a 200-line stderr!
         for field in ("stdout", "stderr"):
             val = updated.get(field)
             if isinstance(val, str) and val.strip():
@@ -731,7 +656,44 @@ def handle_post_tool(event: dict[str, Any]) -> dict[str, Any] | None:
             r = _fold_single_stream(cfg, tool_name, updated["content"], query, budget, min_lines, pressure_mode, session_id)
             if r is not None:
                 updated["content"] = r[0]
+                if isinstance(updated.get("numLines"), int):
+                    updated["numLines"] = r[1]
                 changed = True
+
+    elif tool_name == "WebFetch":
+        for field in ("result", "content", "text"):
+            val = updated.get(field)
+            if isinstance(val, str) and val.strip():
+                r = _fold_single_stream(
+                    cfg, tool_name, val, query, budget, min_lines, pressure_mode, session_id,
+                    allow_empty_abstention=False,
+                )
+                if r is not None:
+                    updated[field] = r[0]
+                    if field == "result" and isinstance(updated.get("bytes"), int):
+                        updated["bytes"] = len(r[0].encode("utf-8"))
+                    changed = True
+                    break
+
+    elif tool_name.startswith("mcp__"):
+        if isinstance(updated.get("content"), list):
+            out_blocks, changed = _fold_mcp_content_list(
+                updated["content"], cfg, tool_name, query, budget, min_lines, pressure_mode, session_id
+            )
+            if changed:
+                updated["content"] = out_blocks
+        else:
+            for field in ("text", "content", "result"):
+                val = updated.get(field)
+                if isinstance(val, str) and val.strip():
+                    r = _fold_single_stream(
+                        cfg, tool_name, val, query, budget, min_lines, pressure_mode, session_id,
+                        allow_empty_abstention=False,
+                    )
+                    if r is not None:
+                        updated[field] = r[0]
+                        changed = True
+                        break
 
     if not changed:
         return None
@@ -751,7 +713,6 @@ def handle_pre_compact(event: dict[str, Any]) -> None:
     session_id = str(event.get("session_id") or "")
     if not session_id:
         return
-    # Always remove any stale prior anchor before computing a fresh one
     try:
         _compact_anchor_path(session_id).unlink(missing_ok=True)
     except OSError:
@@ -770,16 +731,16 @@ def handle_pre_compact(event: dict[str, Any]) -> None:
     q_parts.append(
         "Preserve exact file paths, function/class definitions, key decisions, errors, stack traces, and active edits."
     )
-    query = "\n".join(q_parts)
+    query = redact_secret_text("\n".join(q_parts))
 
-    timeout_s = max(5.0, min(18.0, float(cfg.get("timeout_ms", 12000)) / 1000.0))
+    timeout_s = max(5.0, min(20.0, float(cfg.get("timeout_ms", 12000)) / 1000.0))
     try:
         res = call_sunbeam_fold(
             base_url=str(cfg["url"]),
             document=doc,
             query=query,
             effort=str(cfg["effort"]),
-            budget=float(cfg.get("compact_budget", 0.12)),
+            budget=float(cfg.get("compact_budget", 0.18)),
             session_id=session_id,
             timeout_s=timeout_s,
             api_key=str(cfg.get("api_key") or ""),
@@ -793,7 +754,7 @@ def handle_pre_compact(event: dict[str, Any]) -> None:
     folded = res.get("folded_document")
     if not isinstance(folded, str) or not folded.strip():
         return
-    max_chars = int(cfg.get("compact_max_chars", 14000))
+    max_chars = int(cfg.get("compact_max_chars", 18000))
     if len(folded) > max_chars:
         cut = folded.rfind("\n", 0, max_chars)
         folded = folded[: cut if cut > max_chars // 2 else max_chars] + "\n... [anchor truncated to compact_max_chars] ..."
@@ -840,22 +801,111 @@ def handle_post_compact(event: dict[str, Any]) -> str | None:
     return text if (text and text.strip()) else None
 
 
-def handle_session_end(event: dict[str, Any]) -> None:
-    session_id = str(event.get("session_id") or "")
-    if not session_id:
-        return
-    for p in (_session_state_path(session_id), _compact_anchor_path(session_id)):
+def _find_claude_ancestor_pid() -> int:
+    """
+    Walks ancestor PIDs to find the actual Claude Code process rather than a transient `/bin/sh`
+    wrapper spawned by the hook runner. Returns 0 if no verified non-shell ancestor can be found.
+    """
+    pid = os.getppid()
+    seen: set[int] = set()
+    for _ in range(8):
+        if pid <= 1 or pid in seen:
+            return 0
+        seen.add(pid)
         try:
-            p.unlink(missing_ok=True)
-        except OSError:
-            pass
+            r = subprocess.run(
+                ["ps", "-o", "ppid=,comm=", "-p", str(pid)],
+                capture_output=True,
+                text=True,
+                timeout=0.8,
+            )
+            if r.returncode != 0 or not r.stdout.strip():
+                return 0
+            parts = r.stdout.strip().split(None, 1)
+            if len(parts) < 2:
+                return 0
+            parent_pid = int(parts[0])
+            comm = os.path.basename(parts[1].strip()).lstrip("-").lower()
+            if "claude" in comm or comm == "node":
+                return pid
+            # Keep walking up through shells or wrappers (env, timeout, uv, python, etc.) until verified
+            pid = parent_pid
+        except Exception:
+            return 0
+    return 0
+
+
+def _spawn_exit_shake_worker(transcript_path: str, reason: str, cwd: str) -> bool:
+    """Detaches `sunbeam_shake.py exit-worker` targeting the verified ancestor Claude PID."""
+    worker_script = Path(__file__).resolve().parent / "sunbeam_shake.py"
+    if not worker_script.is_file():
+        return False
+    wait_pid = _find_claude_ancestor_pid()
+    if wait_pid <= 1:
+        return False
+    cmd = [
+        sys.executable,
+        str(worker_script),
+        "exit-worker",
+        f"--transcript={transcript_path}",
+        f"--wait-pid={wait_pid}",
+        f"--reason={reason}",
+        f"--cwd={cwd}",
+    ]
+    worker_env = dict(os.environ)
+    worker_env["PYTHONSAFEPATH"] = "1"
+    try:
+        subprocess.Popen(
+            cmd,
+            env=worker_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+        return True
+    except OSError:
+        return False
+
+
+def handle_session_end(event: dict[str, Any]) -> bool:
+    """Cleans up per-session temp state and optionally launches a detached exit-shake worker."""
+    session_id = str(event.get("session_id") or "")
+    if session_id:
+        for p in (_session_state_path(session_id), _compact_anchor_path(session_id)):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    cfg, _ = load_effective_config()
+    if not cfg.get("enabled", True) or not cfg.get("shake_on_exit", True):
+        return False
+
+    reason = str(event.get("reason") or "").strip().lower()
+    if reason not in _TRUE_EXIT_REASONS:
+        return False
+
+    tp = str(event.get("transcript_path") or "").strip()
+    if not tp or not Path(tp).is_file():
+        return False
+
+    min_tok = int(cfg.get("shake_min_context_tokens", 80000))
+    ctx_tokens = estimate_context_tokens(event)
+    if min_tok > 0 and ctx_tokens < min_tok:
+        _debug(cfg, f"skip exit-shake below threshold ({ctx_tokens} < {min_tok})")
+        return False
+
+    cwd = str(event.get("cwd") or "")
+    return _spawn_exit_shake_worker(tp, reason, cwd)
 
 
 def main() -> int:
     try:
         mode = sys.argv[1] if len(sys.argv) > 1 else "post-tool"
-        raw = sys.stdin.read()
-        if not raw.strip():
+        raw = sys.stdin.read(MAX_STDIN_EVENT_BYTES + 1)
+        if not raw.strip() or len(raw) > MAX_STDIN_EVENT_BYTES:
             return 0
         event = json.loads(raw)
         if not isinstance(event, dict):
