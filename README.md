@@ -140,6 +140,39 @@ Any setting can be overridden per session via `SUNBEAM_*` environment variables 
 
 ---
 
+## Architecture Comparison: `omp` Native Spotlight vs. Sunbeam Claude Code Plugin
+
+Both [`omp`](https://github.com/can1357/oh-my-pi) (`v19.8+`) and `sunbeam-claude-plugin` (`v0.5.1`) can run against the same Sunbeam `/v1/fold` & `/v1/spotlight` model server. Because `omp` owns its entire agent harness while this plugin operates through Claude Code's public hook, MCP, and JSONL session boundaries, each layer is engineered differently:
+
+### 1. Tool Results
+
+| Dimension | `omp` (`spotlight/shape/*`, `spotlight/index.ts`) | `sunbeam-claude-plugin` (`sunbeam_hook.py`, `sunbeam_mcp.py`) |
+|---|---|---|
+| **Interception point** | Native tool pipeline (`read`, `bash`, `eval` shape themselves; all other non-error tools shaped via `shapeCalledTool`) | Claude Code `PostToolUse` hook (`Read`, `Bash`, `Grep`, `WebFetch`, external `mcp__*`) + 5 proactive MCP tools (`sunbeam_focus_file`, `sunbeam_ask_many`, `sunbeam_focus_log`, etc.) |
+| **Query / intent signal** | Injects an explicit `i` (intent) parameter into tool schemas + system prompt (`SPOTLIGHT_INTENT_GUIDANCE`) so the model states its exact reason per call | Automatically inferred from `UserPromptSubmit` + live current-turn assistant text (`extract_live_turn_context`) + tool arguments (CC plugins cannot alter built-in tool schemas) |
+| **Domain-specific shaping** | Multi-layer client pipeline around Spotlight scores: AST outlines (`outline.ts`), Markdown/doc folding (`docs.ts`), test/lint failure+summary extractor (`test-runs.ts`), lossless dump compaction (`dumps.ts`), diff/commit/table/heading preservation (`window.ts`), 400-char line cap | Server-driven `/v1/fold` attention scoring with AST enclosing-signature preservation (`include_dependencies`), independent `Bash` `stdout`/`stderr` folding, low-confidence preview fallback (never drops `Read`/file views to 0 lines), and adaptive high-context tightening (`≥160k` tok → `16%` budget / `≥60` lines) |
+| **Cross-call dedup & recovery** | Stateful `ShapeState` collapses already-seen lines across calls, tracks `hidden`/`folded` spans so re-asking auto-expands whole, and spills full text to `local://` artifacts retrievable via `read local://…` | Stateless per-call `PostToolUse` folding (`is_already_folded` guard) sharing Prefix-KV cache across hook & MCP calls; explicit zoom-in via narrow `Read(offset, limit)` bypass (passes raw) |
+| **Experimentation & fallback** | Built-in `holdout` / `scoreFree` A/B shares and deterministic rule-based fallback when Spotlight is unavailable | Strict fail-open passthrough on server timeout/error (`timeout_ms = 12000`) |
+
+### 2. File Ranking
+
+| Dimension | `omp` (`tools/jfind/cascade.ts`, `tools/jfind/index.ts`) | `sunbeam-claude-plugin` (`sunbeam_search_repo` + `sunbeam_ask_many` + `sunbeam-scout`) |
+|---|---|---|
+| **Discovery & lexical prior** | Workspace lexical keyword scan over eligible files (`query` + `grep_keywords`) | `git ls-files` (or `os.walk` fallback, up to 1,500 files, skipping dotfiles/binaries/`node_modules`) + lexical path (`4×`) and 32 KiB content (`1×`) pre-ranking to top `max_files` (`≤40`) |
+| **Filename ranking** | Single-request Spotlight filename ranking across the full candidate tree (falls back to judge LLM name batches if Spotlight fails); explicitly named files skip filename ranking & sketches | Combined lexical pre-filter + batched `/v1/fold` attention scoring across concatenated file slices (`≤400` lines/file) |
+| **Passage / line localization** | 4-stage cascade: lexical → filename rank → byte-bounded window sketching → full-passage verification (`verifyJudge`), returning top 3 heat ranges per hit | 2-stage pipeline returning top `top_k` (`≤15`) ranked files with exact 1-based line numbers and verbatim lines; follow up with `sunbeam_focus_file` or `sunbeam_ask_many` (1–20 batched questions over one cached Prefix-KV prefill via `/v1/spotlight`), or delegate multi-step exploration to `sunbeam-scout` |
+
+### 3. Compaction
+
+| Dimension | `omp` (`session/compaction/spotlight.ts`, `shake.ts`, `registry.ts`) | `sunbeam-claude-plugin` (`sunbeam_hook.py`, `sunbeam_shake.py`, `sunbeam_reload.py`) |
+|---|---|---|
+| **Method ladder** | Native in-place `methodOrder`: `remote → snapcompact → handoff → spotlight → shake → smolscan → soft` (plus `idleMethodOrder: [spotlight, shake]`) | 3-tier ladder: **Tier 1** lossless-conversation `shake_session` (0 turns dropped if `≥20%` & `≥40k` tool tokens reclaimable) → **Tier 2** Rich Sunbeam Instant Compact (`compact_boundary` + verbatim evidence) → **Tier 3** Claude Code native LLM `/compact` + Compaction Anchor |
+| **How history is updated** | Mutates live session history **in-place** inside `omp`'s own message store | Writes a clean fork (`<new-uuid>.jsonl`, original untouched) and auto-switches **in-place (`same_pid`, ~0.5–1.2s, zero restart, zero shell wrapper)** via `/resume <new-uuid>` in Herdr (`hc`), `tmux`, Kitty, or WezTerm (clipboard `/resume` or optional `~/.zshrc` wrapper elsewhere) |
+| **Scoring & granularity** | Dual-probe Spotlight ranking (`followup + 0.72 × active-state continuity`), `0.35` turn-coherence floor, `0.18` recency blend; auto-switches region → turn granularity on large sessions (`≥3` turns & `≥40` regions, up to `680k` chars/request); degrades to algorithmic `planProgressiveShake` if offline | Tier 1 shakes bulky historical `Read`/`Bash`/`Grep`/`WebFetch` `tool_result`s using hindsight queries (keeping prompts, assistant messages, `thinking` signatures, and `Edit`/`Write` diffs 100% verbatim). Tier 2 collapses pre-tail turns behind `compact_boundary` across up to 16 × `20k`-char chunks (`320k` chars scanned, 15-min chunk-fold cache) |
+| **Target budget & triggers** | `spotlightTargetTokens = 64,000`, `keepRecentTokens = 20,000`; triggers at `thresholdPercent = 80%`, plus warm-prefix-aware idle/cold-resume compaction (`idleThresholdTokens = 200,000`) | OMP-parity **`≤256k` chars (`~64k` tokens)** on `1M` windows (`≤128k` chars / `~32k` tok on `200k`), keeping last **3 turns** verbatim. Triggers proactively at `Stop` (**20% below autocompact window**, configurable), replaces manual `/compact` via `PreCompact` `exit 2` (`/compact --native` 1-shot escape hatch; `≥12%` fail-open floor), and auto-shakes on `SessionEnd` (`≥80k` tok) with SHA-256 `.jsonl.gz` undo backups + active-session fork-restore (`/sunbeam:restore`) |
+
+---
+
 ## Running Tests & Validation
 
 ```bash
