@@ -1,18 +1,22 @@
-# Sunbeam Claude Code Plugin (`v0.4.0`)
+# Sunbeam Claude Code Plugin (`v0.5.0`)
 
 Full-stack, zero-dependency, attention-trained context folding and native Claude Code UI via a live `sunbeam-server` (`/v1/fold` & `/v1/spotlight`).
 
 Works **hands-free out of the box** with recall-first flagship defaults (**`balanced`** preset):
 1. **Native Claude Code UI & Zero-LLM Controls:**
    - **Native `/plugin` `userConfig`:** Configure Server URL, Preset, Effort, Exit-Shake, and **Keychain-backed** `api_key` right inside Claude Code's `/plugin` settings screen.
-   - **Zero-LLM `/sunbeam:*` Commands:** `/sunbeam:status`, `/sunbeam:compact`, `/sunbeam:shake`, `/sunbeam:config`, `/sunbeam:restore`, and `/sunbeam:statusline` execute **locally in `UserPromptSubmit`** with **0 LLM turns, $0 cost, and 0 context tokens spent** — even when your context window is 100% full.
+   - **Zero-LLM `/sunbeam:*` Commands:** `/sunbeam:status`, `/sunbeam:compact`, `/sunbeam:shake`, `/sunbeam:config`, `/sunbeam:restore`, `/sunbeam:reload`, and `/sunbeam:statusline` execute **locally in `UserPromptSubmit`** with **0 LLM turns, $0 cost, and 0 context tokens spent** — even when your context window is 100% full.
    - **Interactive Arrow-Key & Mouse Menu (`/sunbeam:menu`):** Single native `AskUserQuestion` control center inside Claude Code.
    - **Live Responsive `statusLine` (`/sunbeam:statusline install`):** Always-on color footer (`☀ balanced -89% · 122k saved`) that adapts to narrow/medium/wide panes and chains cleanly with existing statusLines (e.g. Starship).
    - **Mouse-Enabled Terminal TUI (`sunbeam_cli.py ui`):** Pure-stdlib `curses` dashboard with click & scroll-wheel support, live `KEY_RESIZE` responsiveness (`40×12` to ultrawide), and light/dark theme colors (`NO_COLOR` compliant).
 2. **Active MCP Spotlight Tools (`.mcp.json`):** 5 zero-dependency stdlib MCP tools (`sunbeam_focus_file`, `sunbeam_ask_many`, `sunbeam_search_repo`, `sunbeam_focus_log`, `sunbeam_shake_session`) that keep raw files out of context and reuse Sunbeam's Prefix-KV cache across follow-up queries.
 3. **Auto-Loaded Skill + Read-Only Scout Subagent:** `skills/sunbeam-context/SKILL.md` guides Claude automatically to use Sunbeam tools first and narrow `Read(offset, limit)` before edits; `agents/sunbeam-scout.md` isolates open-ended repo exploration and log triage in a dedicated read-only subagent.
 4. **Adaptive `PostToolUse` Folding (`Read`, `Bash`, `Grep`, `WebFetch`, external `mcp__*`):** Shrinks verbose outputs by **75–85%** using live-turn assistant intent, preserves enclosing AST signatures and **100% upstream Anthropic prompt-cache hits**, bypasses explicit narrow `Read(offset, limit)` zoom-ins, and strictly excludes Sunbeam's own MCP tools.
-5. **Compaction Anchor + Instant Sunbeam Compact (`/sunbeam:compact`):** Anchors verbatim evidence across `/compact` (`PreCompact` → `SessionStart[compact]`), or creates an instant compacted session fork (`compact_boundary` + `isCompactSummary` + preserved recent turns) without waiting for an LLM summary.
+5. **Zero-Wrapper Instant Reload + Proactive Auto-Compact (`/sunbeam:compact`, `/sunbeam:shake`, `/sunbeam:restore`, `/compact`):**
+   - **Zero-wrapper, zero-restart in-place switching (~0.5–0.8s, same Claude PID):** Auto-detects Herdr (`hc`), `tmux`, Kitty, or WezTerm and switches immediately into compacted/shaken/restored forks via `/resume <new-uuid>` without killing Claude or editing `~/.zshrc`. Outside those terminals, auto-copies `/resume <new-uuid>` to your clipboard (plus optional 1-line `/sunbeam:reload install` shell wrapper).
+   - **Manual `/compact` replacement (`replace_manual_compact`, default ON):** Intercepts manual `/compact <focus>` via `PreCompact` (`exit 2`), runs Sunbeam Instant Compact, and switches in-place (fails open to native `/compact` + Compaction Anchor if offline).
+   - **Proactive Auto-Compact at 20% below autocompact window (`auto_compact_proactive`, default ON):** At clean `Stop` turn boundaries on zero-restart terminals, automatically compacts when context reaches `20%` below Claude Code's autocompact window (adjustable anytime via `/sunbeam:config set auto_compact_below_pct <0..60>` or `auto_compact_tokens <N>`).
+   - **15-minute chunk-fold cache:** Re-running compact with tweaked `--keep-turns` reuses unchanged folded chunks in `0 ms`.
 6. **Automatic Pre-Resume Transcript Shaking (`SessionEnd` + `/sunbeam:shake` + `/sunbeam:restore`):** When a large session (`≥80k` tokens) exits, a detached background worker safely folds bulky historical `tool_result` outputs (keeping recent turns, human prompts, assistant messages, cryptographic `thinking` signatures, and `Edit`/`Write` diffs 100% verbatim) with an automatic SHA-256-verified `.jsonl.gz` undo backup so your next `claude --resume` starts lean automatically.
 
 ---
@@ -24,7 +28,7 @@ Works **hands-free out of the box** with recall-first flagship defaults (**`bala
 claude plugin marketplace add alexandernicholson/sunbeam-claude-plugin
 claude plugin install sunbeam@sunbeam-marketplace
 ```
-For an existing installation, refresh the marketplace and update to **0.4.0**:
+For an existing installation, refresh the marketplace and update to **0.5.0**:
 ```bash
 claude plugin marketplace update sunbeam-marketplace
 claude plugin update sunbeam@sunbeam-marketplace
@@ -95,7 +99,8 @@ Claude also gets the read-only **`sunbeam-scout`** subagent (`agents/sunbeam-sco
 | `/sunbeam:shake` | **Zero-LLM local** | Estimate reclaimable tokens (`--estimate`) or shake older tool outputs into a lean fork |
 | `/sunbeam:config` | **Zero-LLM local** | View & edit persistent settings or switch presets (`balanced`, `aggressive`, `light`, `compaction-only`) |
 | `/sunbeam:statusline` | **Zero-LLM local** | Install, uninstall, or preview the live responsive Claude Code footer bar |
-| `/sunbeam:restore` | **Zero-LLM local** | List or restore SHA-256-verified `.jsonl.gz` backups from automatic exit-shakes |
+| `/sunbeam:reload` | **Zero-LLM local** | Inspect zero-wrapper reload backend (`hc`/`tmux`/`kitty`/`wezterm`) or install/uninstall optional shell wrapper |
+| `/sunbeam:restore` | **Zero-LLM local** | List or restore SHA-256-verified `.jsonl.gz` backups (fork-restores active sessions safely + auto-reloads) |
 | `/sunbeam:fold <file> <query>` | Local CLI | Fold any file on demand |
 | `python3 scripts/sunbeam_cli.py ui` | Full TTY TUI | Mouse-enabled, responsive `curses` dashboard (`1-4`/click tabs, live toggles, backups) |
 
@@ -131,7 +136,7 @@ python3 scripts/sunbeam_cli.py resume --compact <session-uuid>
 ```
 
 ### Environment Variable Overrides
-Any setting can be overridden per session via `SUNBEAM_*` environment variables (`SUNBEAM_URL`, `SUNBEAM_API_KEY`, `SUNBEAM_EFFORT`, `SUNBEAM_BUDGET`, `SUNBEAM_MIN_LINES`, `SUNBEAM_MIN_CONTEXT_TOKENS`, `SUNBEAM_HIGH_CONTEXT_TOKENS`, `SUNBEAM_HIGH_CONTEXT_BUDGET`, `SUNBEAM_HIGH_CONTEXT_MIN_LINES`, `SUNBEAM_COMPACT_ANCHOR`, `SUNBEAM_COMPACT_BUDGET`, `SUNBEAM_COMPACT_MAX_CHARS`, `SUNBEAM_COMPACT_KEEP_RECENT_TURNS`, `SUNBEAM_SHAKE_ON_EXIT`, `SUNBEAM_SHAKE_MIN_CONTEXT_TOKENS`, `SUNBEAM_SHAKE_BUDGET`, `SUNBEAM_SHAKE_MIN_LINES`, `SUNBEAM_SHAKE_MIN_CHARS`, `SUNBEAM_SHAKE_KEEP_RECENT_TURNS`, `SUNBEAM_SHAKE_CONCURRENCY`, `SUNBEAM_TOOLS`, `SUNBEAM_TIMEOUT_MS`, `SUNBEAM_DEBUG`, `SUNBEAM_DISABLED`, `SUNBEAM_CONFIG_PATH`, `SUNBEAM_WORKSPACE_ROOT`).
+Any setting can be overridden per session via `SUNBEAM_*` environment variables (`SUNBEAM_URL`, `SUNBEAM_API_KEY`, `SUNBEAM_EFFORT`, `SUNBEAM_BUDGET`, `SUNBEAM_MIN_LINES`, `SUNBEAM_MIN_CONTEXT_TOKENS`, `SUNBEAM_HIGH_CONTEXT_TOKENS`, `SUNBEAM_HIGH_CONTEXT_BUDGET`, `SUNBEAM_HIGH_CONTEXT_MIN_LINES`, `SUNBEAM_COMPACT_ANCHOR`, `SUNBEAM_COMPACT_BUDGET`, `SUNBEAM_COMPACT_MAX_CHARS`, `SUNBEAM_COMPACT_KEEP_RECENT_TURNS`, `SUNBEAM_SHAKE_ON_EXIT`, `SUNBEAM_SHAKE_MIN_CONTEXT_TOKENS`, `SUNBEAM_SHAKE_BUDGET`, `SUNBEAM_SHAKE_MIN_LINES`, `SUNBEAM_SHAKE_MIN_CHARS`, `SUNBEAM_SHAKE_KEEP_RECENT_TURNS`, `SUNBEAM_SHAKE_CONCURRENCY`, `SUNBEAM_TOOLS`, `SUNBEAM_TIMEOUT_MS`, `SUNBEAM_AUTO_RELOAD`, `SUNBEAM_REPLACE_MANUAL_COMPACT`, `SUNBEAM_AUTO_COMPACT_PROACTIVE`, `SUNBEAM_AUTO_COMPACT_BELOW_PCT`, `SUNBEAM_AUTO_COMPACT_WINDOW_TOKENS`, `SUNBEAM_AUTO_COMPACT_TOKENS`, `SUNBEAM_COPY_RESUME_CMD`, `SUNBEAM_DEBUG`, `SUNBEAM_DISABLED`, `SUNBEAM_CONFIG_PATH`, `SUNBEAM_WORKSPACE_ROOT`).
 
 ---
 

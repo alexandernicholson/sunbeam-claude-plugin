@@ -66,6 +66,73 @@ _ELIGIBLE_SHAKE_TOOLS = frozenset({"Read", "Bash", "Grep", "WebFetch"})
 _TRUE_EXIT_REASONS = frozenset({"prompt_input_exit", "logout", "sigint", "sigterm", "eof"})
 _MAX_BACKUP_COUNT = 10
 _MAX_TRANSCRIPT_BYTES = 256 * 1024 * 1024
+_FOLD_CACHE_DIR = STATE_DIR / "fold_cache"
+_FOLD_CACHE_TTL_SECS = 900.0
+_FOLD_CACHE_MAX_ENTRIES = 64
+
+
+def _fold_cache_key(
+    doc: str,
+    query: str,
+    budget: float,
+    effort: str,
+    per_chunk_cap: int,
+    *,
+    endpoint_url: str = "",
+    api_key: str = "",
+) -> str:
+    h = hashlib.sha256()
+    key_tag = hashlib.sha256(api_key.encode("utf-8", errors="ignore")).hexdigest()[:16] if api_key else ""
+    fields = (
+        endpoint_url,
+        key_tag,
+        effort,
+        f"{budget:.4f}",
+        str(per_chunk_cap),
+        query,
+        doc,
+    )
+    for f in fields:
+        b = f.encode("utf-8", errors="ignore")
+        h.update(f"{len(b)}:".encode("ascii"))
+        h.update(b)
+    return h.hexdigest()[:32]
+
+
+def _fold_cache_get(key: str) -> str | None:
+    raw = read_secure(_FOLD_CACHE_DIR / f"{key}.txt", max_bytes=256 * 1024, max_age_s=_FOLD_CACHE_TTL_SECS)
+    return raw if raw else None
+
+
+def _fold_cache_put(key: str, text: str) -> None:
+    if not text or not ensure_secure_dir(_FOLD_CACHE_DIR):
+        return
+    write_secure(_FOLD_CACHE_DIR / f"{key}.txt", text)
+    now = time.time()
+    live: list[tuple[float, Path]] = []
+    try:
+        for p in _FOLD_CACHE_DIR.iterdir():
+            if p.suffix != ".txt":
+                continue
+            try:
+                st = os.lstat(p)
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    continue
+                if (now - st.st_mtime) > _FOLD_CACHE_TTL_SECS:
+                    p.unlink(missing_ok=True)
+                else:
+                    live.append((st.st_mtime, p))
+            except OSError:
+                continue
+        if len(live) > _FOLD_CACHE_MAX_ENTRIES:
+            live.sort(key=lambda pair: pair[0], reverse=True)
+            for _, old in live[_FOLD_CACHE_MAX_ENTRIES:]:
+                try:
+                    old.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    except OSError:
+        pass
 
 
 def _is_valid_uuid(s: str) -> bool:
@@ -988,6 +1055,17 @@ def shake_session(
                 if "session_id" in d:
                     d["session_id"] = new_sid
                 out_lines.append(json.dumps(d, ensure_ascii=False, separators=(",", ":")))
+            out_lines.append(
+                json.dumps(
+                    {
+                        "type": "custom-title",
+                        "customTitle": f"sunbeam-shake-{new_sid[:8]}",
+                        "sessionId": new_sid,
+                    },
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+            )
             fork_path = path.parent / f"{new_sid}.jsonl"
             _write_jsonl_atomic(fork_path, out_lines)
             record_stat(
@@ -1233,6 +1311,18 @@ def compact_session(
 
         def _fold_compact_chunk(idx: int) -> tuple[int, str]:
             ch = chunks[idx]
+            ckey = _fold_cache_key(
+                ch,
+                focus_query,
+                eff_budget,
+                effort,
+                per_chunk_cap,
+                endpoint_url=str(cfg["url"]),
+                api_key=str(cfg.get("api_key") or ""),
+            )
+            cached = _fold_cache_get(ckey)
+            if cached is not None:
+                return idx, cached[:per_chunk_cap]
             rem = deadline - time.monotonic()
             if rem <= 2.0:
                 raise RuntimeError("Sunbeam compact timed out before folding all transcript chunks.")
@@ -1254,9 +1344,12 @@ def compact_session(
                 raise RuntimeError("Sunbeam returned an invalid response during compact.")
             fd = str(res.get("folded_document") or "").strip()
             if fd and res.get("abstention_tier") != "no_hits":
-                return idx, fd[:per_chunk_cap]
-            prev_txt, _ = render_low_conf_preview(ch.splitlines(), res, eff_budget)
-            return idx, prev_txt[:per_chunk_cap]
+                out_snip = fd[:per_chunk_cap]
+            else:
+                prev_txt, _ = render_low_conf_preview(ch.splitlines(), res, eff_budget)
+                out_snip = prev_txt[:per_chunk_cap]
+            _fold_cache_put(ckey, out_snip)
+            return idx, out_snip
 
         # Fold newest chunks first with bounded concurrency=2 (overlaps RTT without queue blowup)
         workers = min(2, len(chunks))
@@ -1409,6 +1502,11 @@ def compact_session(
             rc["sessionId"] = new_sid
         if "session_id" in rc:
             rc["session_id"] = new_sid
+        # Strip stale pre-compact usage stamps so post-compact token estimators don't see old pre-compact counts!
+        if isinstance(rc.get("message"), dict) and "usage" in rc["message"]:
+            rc["message"].pop("usage", None)
+        if "usage" in rc:
+            rc.pop("usage", None)
         if isinstance(rc.get("sourceToolAssistantUUID"), str):
             mapped = uuid_remap.get(rc["sourceToolAssistantUUID"])
             if mapped:
@@ -1418,6 +1516,13 @@ def compact_session(
         out_rows.append(rc)
         prev_uuid = new_u
 
+    out_rows.append(
+        {
+            "type": "custom-title",
+            "customTitle": f"sunbeam-compact-{new_sid[:8]}",
+            "sessionId": new_sid,
+        }
+    )
     out_rows.append(
         {
             "type": "last-prompt",
@@ -1448,6 +1553,7 @@ def compact_session(
         "new_session_id": new_sid,
         "fork_path": str(fork_path),
         "pre_tokens": pre_tokens,
+        "chain_msg_tokens": chain_msg_tokens,
         "post_tokens": post_tokens,
         "est_tokens_saved": est_saved,
         "preserved_turns": actual_keep,
@@ -1477,8 +1583,14 @@ def list_backups() -> list[dict[str, Any]]:
     return items
 
 
-def restore_session(session_id: str, *, force: bool = False) -> dict[str, Any]:
-    """Restores an in-place shaken session from its SHA-256-verified `.jsonl.gz` backup."""
+def restore_session(session_id: str, *, force: bool = False, as_fork: bool = False) -> dict[str, Any]:
+    """
+    Restores an in-place shaken session from its SHA-256-verified `.jsonl.gz` backup.
+    When `as_fork=True` (used for restoring the currently active live session safely),
+    unpacks into a brand-new fork UUID with rewritten `sessionId` so Claude Code can switch
+    into it immediately via `/resume <new_sid>` with zero live-file mutation!
+    """
+    session_id = (session_id or "").strip().lower()
     if not _is_valid_uuid(session_id):
         raise ValueError("Specify a valid 36-character session UUID to restore.")
     sdir = BACKUP_DIR / session_hash(session_id)
@@ -1504,7 +1616,7 @@ def restore_session(session_id: str, *, force: bool = False) -> dict[str, Any]:
         target = _validate_transcript_path(Path(str(manifest.get("original_path") or "")))
         if target.stem != session_id:
             raise RuntimeError("Backup target filename does not match requested session ID.")
-        if not force and (time.time() - os.lstat(target).st_mtime) < 30.0:
+        if not as_fork and not force and (time.time() - os.lstat(target).st_mtime) < 30.0:
             raise RuntimeError("Session was modified <30s ago (looks active). Close Claude Code first or pass --force.")
 
         expected_size = int(manifest.get("bytes_before") or 0)
@@ -1534,15 +1646,56 @@ def restore_session(session_id: str, *, force: bool = False) -> dict[str, Any]:
         if actual_sha != manifest.get("sha256_orig"):
             raise RuntimeError("Backup SHA-256 verification failed; refusing to restore.")
         lines = orig_bytes.decode("utf-8").splitlines()
+        parsed_rows: list[dict[str, Any]] = []
         for ln in lines:
             if ln.strip():
-                json.loads(ln)
+                obj = json.loads(ln)
+                if not isinstance(obj, dict):
+                    raise RuntimeError("Backup contains non-object JSONL row.")
+                parsed_rows.append(obj)
+
+        if as_fork:
+            new_sid = str(uuid.uuid4())
+            out_lines: list[str] = []
+            for row in parsed_rows:
+                rc = dict(row)
+                if "sessionId" in rc:
+                    rc["sessionId"] = new_sid
+                if "session_id" in rc:
+                    rc["session_id"] = new_sid
+                out_lines.append(json.dumps(rc, ensure_ascii=False, separators=(",", ":")))
+            out_lines.append(
+                json.dumps(
+                    {
+                        "type": "custom-title",
+                        "customTitle": f"sunbeam-restore-{new_sid[:8]}",
+                        "sessionId": new_sid,
+                    },
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+            )
+            fork_path = target.parent / f"{new_sid}.jsonl"
+            _write_jsonl_atomic(fork_path, out_lines)
+            return {
+                "ok": True,
+                "session_id": session_id,
+                "new_session_id": new_sid,
+                "as_fork": True,
+                "restored_path": str(fork_path),
+                "bytes": len(orig_bytes),
+                "resume_cmd": f"claude --resume {new_sid}",
+            }
+
         _write_jsonl_atomic(target, lines)
         return {
             "ok": True,
             "session_id": session_id,
+            "new_session_id": session_id,
+            "as_fork": False,
             "restored_path": str(target),
             "bytes": len(orig_bytes),
+            "resume_cmd": f"claude --resume {session_id}",
         }
     finally:
         _release_session_lock(lock_fd)

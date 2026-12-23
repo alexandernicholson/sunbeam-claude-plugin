@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 USER_AGENT = f"sunbeam-claude-plugin/{VERSION}"
 
 CONFIG_DIR = Path.home() / ".config" / "sunbeam-claude-plugin"
@@ -123,6 +123,13 @@ DEFAULTS: dict[str, Any] = {
     "url": "http://127.0.0.1:8091",
     "api_key": "",
     "timeout_ms": 12000,
+    "auto_reload": True,
+    "replace_manual_compact": True,
+    "auto_compact_proactive": True,
+    "auto_compact_below_pct": 20,
+    "auto_compact_window_tokens": 0,
+    "auto_compact_tokens": 0,
+    "copy_resume_cmd": True,
     "debug": False,
     **{k: v for k, v in PRESETS["balanced"].items() if k != "description"},
 }
@@ -178,6 +185,26 @@ KEY_ALIASES: dict[str, str] = {
     "timeout": "timeout_ms",
     "timeout-ms": "timeout_ms",
     "timeout_ms": "timeout_ms",
+    "auto-reload": "auto_reload",
+    "auto_reload": "auto_reload",
+    "reload": "auto_reload",
+    "replace-manual-compact": "replace_manual_compact",
+    "replace_manual_compact": "replace_manual_compact",
+    "replace-compact": "replace_manual_compact",
+    "auto-compact": "auto_compact_proactive",
+    "auto-compact-proactive": "auto_compact_proactive",
+    "auto_compact_proactive": "auto_compact_proactive",
+    "auto-compact-below-pct": "auto_compact_below_pct",
+    "auto_compact_below_pct": "auto_compact_below_pct",
+    "autocompact-below-pct": "auto_compact_below_pct",
+    "auto-compact-window": "auto_compact_window_tokens",
+    "auto-compact-window-tokens": "auto_compact_window_tokens",
+    "auto_compact_window_tokens": "auto_compact_window_tokens",
+    "auto-compact-tokens": "auto_compact_tokens",
+    "auto_compact_tokens": "auto_compact_tokens",
+    "copy-resume": "copy_resume_cmd",
+    "copy-resume-cmd": "copy_resume_cmd",
+    "copy_resume_cmd": "copy_resume_cmd",
     "debug": "debug",
 }
 
@@ -211,6 +238,13 @@ ENV_MAP: list[tuple[str, str]] = [
     ("SUNBEAM_SHAKE_CONCURRENCY", "shake_concurrency"),
     ("SUNBEAM_TOOLS", "tools"),
     ("SUNBEAM_TIMEOUT_MS", "timeout_ms"),
+    ("SUNBEAM_AUTO_RELOAD", "auto_reload"),
+    ("SUNBEAM_REPLACE_MANUAL_COMPACT", "replace_manual_compact"),
+    ("SUNBEAM_AUTO_COMPACT_PROACTIVE", "auto_compact_proactive"),
+    ("SUNBEAM_AUTO_COMPACT_BELOW_PCT", "auto_compact_below_pct"),
+    ("SUNBEAM_AUTO_COMPACT_WINDOW_TOKENS", "auto_compact_window_tokens"),
+    ("SUNBEAM_AUTO_COMPACT_TOKENS", "auto_compact_tokens"),
+    ("SUNBEAM_COPY_RESUME_CMD", "copy_resume_cmd"),
     ("SUNBEAM_DEBUG", "debug"),
 ]
 
@@ -364,8 +398,27 @@ def coerce_value(key: str, raw: Any) -> Any:
     if key == "api_key":
         s = str(raw).strip()
         return "" if s.lower() in ("none", "clear", "unset") else validate_api_key(s)
-    if key in ("enabled", "compact_anchor", "shake_on_exit", "debug"):
+    if key in (
+        "enabled",
+        "compact_anchor",
+        "shake_on_exit",
+        "auto_reload",
+        "replace_manual_compact",
+        "auto_compact_proactive",
+        "copy_resume_cmd",
+        "debug",
+    ):
         return parse_bool(raw)
+    if key == "auto_compact_below_pct":
+        if isinstance(raw, bool):
+            raise ValueError("auto_compact_below_pct must be an integer between 0 and 60")
+        s = str(raw).strip().rstrip("%")
+        if not re.fullmatch(r"\d+", s):
+            raise ValueError("auto_compact_below_pct must be an integer between 0 and 60")
+        v = int(s)
+        if v < 0 or v > 60:
+            raise ValueError("auto_compact_below_pct must be between 0 and 60")
+        return v
     if key == "effort":
         v = str(raw).strip().lower()
         if v == "medium":
@@ -400,16 +453,26 @@ def coerce_value(key: str, raw: Any) -> Any:
         if v < 1 or v > 8:
             raise ValueError("shake_concurrency must be between 1 and 8")
         return v
-    if key in ("min_context_tokens", "high_context_tokens", "shake_min_context_tokens"):
+    if key in (
+        "min_context_tokens",
+        "high_context_tokens",
+        "shake_min_context_tokens",
+        "auto_compact_window_tokens",
+        "auto_compact_tokens",
+    ):
         if isinstance(raw, bool):
             raise ValueError(f"{key} must be a non-negative integer")
         s = str(raw).strip().lower()
-        if s.endswith("k"):
+        if s.endswith("m"):
+            v = int(_finite_float(s[:-1], key) * 1_000_000)
+        elif s.endswith("k"):
             v = int(_finite_float(s[:-1], key) * 1000)
         else:
             v = int(_finite_float(s, key))
-        if v < 0:
-            raise ValueError(f"{key} must be >= 0")
+        if v < 0 or v > 4_000_000:
+            raise ValueError(f"{key} must be between 0 and 4000000")
+        if key in ("auto_compact_window_tokens", "auto_compact_tokens") and 0 < v < 32_000:
+            raise ValueError(f"{key} must be 0 (auto) or between 32000 and 4000000")
         return v
     if key == "compact_max_chars":
         v = int(_finite_float(raw, key))

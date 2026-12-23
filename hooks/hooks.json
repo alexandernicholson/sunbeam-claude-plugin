@@ -1,5 +1,5 @@
 {
-  "description": "Sunbeam attention-trained context folding (adaptive PostToolUse + PreCompact/SessionStart anchor + detached SessionEnd auto-shake)",
+  "description": "Sunbeam attention-trained context folding (adaptive PostToolUse + PreCompact/SessionStart anchor + proactive Stop auto-compact + detached SessionEnd auto-shake)",
   "hooks": {
     "UserPromptSubmit": [
       {
@@ -30,7 +30,18 @@
           {
             "type": "command",
             "command": "PYTHONSAFEPATH=1 python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/sunbeam_hook.py\" pre-compact",
-            "timeout": 25
+            "timeout": 90
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "PYTHONSAFEPATH=1 python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/sunbeam_hook.py\" stop",
+            "timeout": 90
           }
         ]
       }

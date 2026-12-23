@@ -21,6 +21,7 @@ import sunbeam_cli  # noqa: E402
 import sunbeam_client  # noqa: E402
 import sunbeam_config  # noqa: E402
 import sunbeam_hook  # noqa: E402
+import sunbeam_reload  # noqa: E402
 import sunbeam_shake  # noqa: E402
 import sunbeam_statusline  # noqa: E402
 import sunbeam_tui  # noqa: E402
@@ -97,7 +98,8 @@ class TestSunbeamUiV04(unittest.TestCase):
 
         for p in (
             mock.patch.multiple(sunbeam_client, CACHE_DIR=cache, STATE_DIR=cache / "state", BACKUP_DIR=cache / "backups", LOCK_DIR=cache / "locks", STATS_FILE=cache / "stats.jsonl"),
-            mock.patch.multiple(sunbeam_hook, CACHE_DIR=cache, STATE_DIR=cache / "state", STATS_FILE=cache / "stats.jsonl"),
+            mock.patch.multiple(sunbeam_hook, CACHE_DIR=cache, STATE_DIR=cache / "state", LOCK_DIR=cache / "locks", STATS_FILE=cache / "stats.jsonl"),
+            mock.patch.multiple(sunbeam_reload, STATE_DIR=cache / "state", LOCK_DIR=cache / "locks"),
             mock.patch.multiple(sunbeam_shake, CLAUDE_PROJECTS_DIR=self.proj_root, BACKUP_DIR=cache / "backups", LOCK_DIR=cache / "locks", STATE_DIR=cache / "state"),
             mock.patch.object(sunbeam_cli, "STATS_FILE", cache / "stats.jsonl"),
             mock.patch.multiple(sunbeam_statusline, STATS_FILE=cache / "stats.jsonl", UPSTREAM_STATE_PATH=self.upstream_file),
@@ -174,13 +176,13 @@ class TestSunbeamUiV04(unittest.TestCase):
         self.assertIn("Keychain", r_key["stopReason"])
         self.assertNotIn("SUPER_SECRET", r_key["stopReason"])
 
-        # /sunbeam:shake --in-place and active-session /sunbeam:restore are blocked!
+        # /sunbeam:shake --in-place and /sunbeam:restore --force are blocked in chat!
         r_inp = sunbeam_hook.handle_prompt({"session_id": sid, "prompt": "/sunbeam:shake --in-place", "cwd": self.tmp.name, "transcript_path": str(tp)})
         self.assertIn("disabled for an active live session", r_inp["stopReason"])
 
-        r_res = sunbeam_hook.handle_prompt({"session_id": sid, "prompt": f"/sunbeam:restore {sid}", "cwd": self.tmp.name})
+        r_res = sunbeam_hook.handle_prompt({"session_id": sid, "prompt": f"/sunbeam:restore {sid} --force", "cwd": self.tmp.name})
         self.assertIs(r_res["continue"], False)
-        self.assertIn("currently active live session", r_res["stopReason"])
+        self.assertIn("--force is disabled", r_res["stopReason"])
 
         # Unquoted multi-word --query works cleanly in local /sunbeam:compact!
         r_cmp = sunbeam_hook.handle_prompt({"session_id": sid, "prompt": "/sunbeam:compact --query preserve auth bug", "cwd": self.tmp.name, "transcript_path": str(tp)})

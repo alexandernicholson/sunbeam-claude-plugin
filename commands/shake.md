@@ -1,6 +1,6 @@
 ---
-description: Estimate reclaimable tokens or shake bulky historical tool outputs into a lean fork (runs locally with zero LLM tokens)
-argument-hint: "[--estimate | --keep-turns N | --budget 0.22 | --query <focus> | <session-uuid>]"
+description: Estimate reclaimable tokens or shake bulky historical tool outputs with automatic in-place reload (runs locally with zero LLM tokens)
+argument-hint: "[--estimate | --keep-turns N | --budget 0.22 | --query <focus> | --no-reload | <session-uuid>]"
 disable-model-invocation: true
 allowed-tools: Bash
 ---
@@ -13,4 +13,4 @@ Safety rules:
 
 User arguments: `$ARGUMENTS`
 
-Display the formatted panel verbatim inside a fenced code block so box alignment is preserved, and highlight the `claude --resume <new-uuid>` command when a fork is created.
+Display the formatted panel verbatim inside a fenced code block so box alignment is preserved.

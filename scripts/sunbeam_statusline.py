@@ -48,6 +48,7 @@ from sunbeam_client import (  # noqa: E402
     write_secure,
 )
 from sunbeam_config import CONFIG_DIR, load_effective_config  # noqa: E402
+from sunbeam_reload import save_context_window_hint  # noqa: E402
 
 CLAUDE_SETTINGS_PATH = Path.home() / ".claude" / "settings.json"
 UPSTREAM_STATE_PATH = CONFIG_DIR / "statusline_upstream.json"
@@ -169,6 +170,14 @@ def render_sunbeam_segment(
     if isinstance(payload, dict):
         cw = payload.get("context_window")
         if isinstance(cw, dict):
+            cw_sz = _safe_int(cw.get("context_window_size"), 0)
+            if cw_sz > 0:
+                p_cwd = str(payload.get("cwd") or "")
+                if not p_cwd and isinstance(payload.get("workspace"), dict):
+                    p_cwd = str(payload["workspace"].get("current_dir") or "")
+                p_sid = str(payload.get("session_id") or "")
+                if p_cwd or p_sid:
+                    save_context_window_hint(p_cwd, cw_sz, session_id=p_sid)
             cur_u = cw.get("current_usage")
             if isinstance(cur_u, dict):
                 ctx_tok = (
@@ -178,7 +187,6 @@ def render_sunbeam_segment(
                 )
             if ctx_tok == 0:
                 up = _safe_float(cw.get("used_percentage"), 0.0)
-                cw_sz = _safe_int(cw.get("context_window_size"), 0)
                 if up > 0 and cw_sz > 0:
                     ctx_tok = int(round((up / 100.0) * cw_sz))
 

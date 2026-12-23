@@ -78,6 +78,15 @@ from sunbeam_statusline import (  # noqa: E402
     render_sunbeam_segment,
     uninstall_statusline,
 )
+from sunbeam_reload import (  # noqa: E402
+    compute_auto_compact_threshold,
+    copy_to_clipboard,
+    detect_reload_backend,
+    install_shell_wrapper,
+    schedule_reload,
+    shell_wrapper_installed,
+    uninstall_shell_wrapper,
+)
 
 MAX_PROBE_BYTES = 256 * 1024
 MAX_FOLD_FILE_BYTES = 4 * 1024 * 1024
@@ -411,7 +420,14 @@ def _load_last_shake(cwd: str = "") -> dict[str, Any] | None:
         return None
 
 
-def render_status(*, width: int | None = None, color_mode: str = "auto", cwd: str = "") -> tuple[str, int]:
+def render_status(
+    *,
+    width: int | None = None,
+    color_mode: str = "auto",
+    cwd: str = "",
+    transcript_path: str = "",
+    session_id: str = "",
+) -> tuple[str, int]:
     cfg, overrides = load_effective_config()
     health, metrics, err = _probe_config(cfg)
     enabled = bool(cfg["enabled"])
@@ -455,12 +471,12 @@ def render_status(*, width: int | None = None, color_mode: str = "auto", cwd: st
     if cfg["high_context_tokens"] and cfg["tools"]:
         lines.extend(
             b.row_wrap(
-                "Adaptive Pressure",
+                "Adaptive Limit",
                 f"≥{_fmt_tok(cfg['high_context_tokens'])} tok → {_fmt_pct(cfg['high_context_budget'])} (≥{cfg['high_context_min_lines']} ln)",
             )
         )
     else:
-        lines.append(b.row("Adaptive Pressure", "off"))
+        lines.append(b.row("Adaptive Limit", "off"))
     anchor_s = (
         f"● On · {_fmt_pct(cfg['compact_budget'])} (≤{_fmt_tok(cfg['compact_max_chars'])} chars, keep {cfg['compact_keep_recent_turns']} turns)"
         if cfg["compact_anchor"]
@@ -473,6 +489,38 @@ def render_status(*, width: int | None = None, color_mode: str = "auto", cwd: st
         else "○ Off"
     )
     lines.extend(b.row_wrap("Exit Auto-Shake", shake_s))
+    rel_be = detect_reload_backend(allow_shell_wrapper=True)
+    auto_rel = bool(cfg.get("auto_reload", True))
+    rel_s = (
+        f"● {rel_be['label']}" if (auto_rel and rel_be["kind"] != "none")
+        else ("○ Clipboard / manual (zero wrapper in hc/tmux/kitty/wezterm)" if auto_rel else "○ Off")
+    )
+    lines.extend(b.row_wrap("Instant Reload", rel_s))
+    ac_info = compute_auto_compact_threshold(
+        cfg, cwd=cwd or os.getcwd(), transcript_path=transcript_path, session_id=session_id
+    )
+    if ac_info["enabled"]:
+        if auto_rel and rel_be.get("in_place"):
+            ac_s = (
+                f"● On · {_fmt_tok(ac_info['trigger_tokens'])} tok "
+                f"({ac_info['trigger_source']} · win ~{_fmt_tok(ac_info['autocompact_window'])})"
+            )
+        else:
+            ac_s = (
+                f"○ Standby ({_fmt_tok(ac_info['trigger_tokens'])} tok · needs auto_reload + hc/tmux/kitty/wezterm)"
+            )
+    else:
+        ac_s = "○ Off"
+    lines.extend(b.row_wrap("Auto-Compact", ac_s))
+    if cfg.get("replace_manual_compact", True):
+        rep_s = (
+            "● On (manual /compact → Sunbeam)"
+            if (auto_rel and rel_be["kind"] != "none")
+            else "○ Standby (needs active reload backend)"
+        )
+    else:
+        rep_s = "○ Off"
+    lines.extend(b.row_wrap("Replace /compact", rep_s))
     lines.extend(b.row_wrap("MCP + Scout", "● 5 spotlight tools + sunbeam-scout subagent"))
 
     rows = _load_local_stats()
@@ -524,7 +572,14 @@ def cmd_status() -> int:
     return rc
 
 
-def render_config_show(*, width: int | None = None, color_mode: str = "auto") -> tuple[str, int]:
+def render_config_show(
+    *,
+    width: int | None = None,
+    color_mode: str = "auto",
+    cwd: str = "",
+    transcript_path: str = "",
+    session_id: str = "",
+) -> tuple[str, int]:
     cfg, overrides = load_effective_config()
     health, _, err = _probe_config(cfg)
 
@@ -548,6 +603,26 @@ def render_config_show(*, width: int | None = None, color_mode: str = "auto") ->
         if cfg["shake_on_exit"]
         else "○ Off"
     )
+    rel_be = detect_reload_backend(allow_shell_wrapper=True)
+    auto_rel = bool(cfg.get("auto_reload", True))
+    ac_info = compute_auto_compact_threshold(
+        cfg, cwd=cwd or os.getcwd(), transcript_path=transcript_path, session_id=session_id
+    )
+    if ac_info["enabled"]:
+        if auto_rel and rel_be.get("in_place"):
+            ac_cfg_str = f"● On · {_fmt_tok(ac_info['trigger_tokens'])} tok ({ac_info['trigger_source']})"
+        else:
+            ac_cfg_str = f"○ Standby · {_fmt_tok(ac_info['trigger_tokens'])} tok (needs hc/tmux/kitty/wezterm)"
+    else:
+        ac_cfg_str = "○ Off"
+    if cfg.get("replace_manual_compact", True):
+        rep_cfg_str = (
+            "● On (manual /compact → Sunbeam)"
+            if (auto_rel and rel_be["kind"] != "none")
+            else "○ Standby (needs reload backend)"
+        )
+    else:
+        rep_cfg_str = "○ Off"
 
     b = _Box(width, color_mode=color_mode)
     lines = [
@@ -587,6 +662,21 @@ def render_config_show(*, width: int | None = None, color_mode: str = "auto") ->
                 shake_exit_str,
             ),
         ),
+        *b.row_wrap(
+            "Instant Reload",
+            _tag("auto_reload", f"● On ({rel_be['label']})" if auto_rel else "○ Off"),
+        ),
+        *b.row_wrap(
+            "Replace /compact",
+            _tag("replace_manual_compact", rep_cfg_str),
+        ),
+        *b.row_wrap(
+            "Auto-Compact",
+            _tag_any(
+                ("auto_compact_proactive", "auto_compact_below_pct", "auto_compact_window_tokens", "auto_compact_tokens"),
+                ac_cfg_str,
+            ),
+        ),
         b.row("Timeout", _tag("timeout_ms", f"{cfg['timeout_ms']} ms (fail-open)")),
         b.mid("Presets" + (f" [{overrides['preset']}]" if "preset" in overrides else "")),
     ])
@@ -597,8 +687,8 @@ def render_config_show(*, width: int | None = None, color_mode: str = "auto") ->
 
     lines.append(b.mid("Quick Actions"))
     lines.extend(b.line_wrap("/sunbeam:menu  |  /sunbeam:status  |  /sunbeam:compact", color="cyan"))
-    lines.extend(b.line_wrap("/sunbeam:config preset <balanced|aggressive|light|compaction-only>", color="cyan"))
-    lines.extend(b.line_wrap("/sunbeam:shake  |  /sunbeam:restore  |  /sunbeam:statusline install", color="cyan"))
+    lines.extend(b.line_wrap("/sunbeam:config set auto_compact_below_pct <0..60>  |  auto_compact_tokens <N>", color="cyan"))
+    lines.extend(b.line_wrap("/sunbeam:shake  |  /sunbeam:restore  |  /sunbeam:reload  |  /sunbeam:statusline", color="cyan"))
     lines.append(b.bot())
     return "\n".join(lines), 0
 
@@ -619,27 +709,31 @@ def render_config(
     width: int | None = None,
     color_mode: str = "auto",
     forbid_secret_chat: bool = False,
+    cwd: str = "",
+    transcript_path: str = "",
+    session_id: str = "",
 ) -> tuple[str, int]:
-    if not args or args[0] in ("show", "get", "view"):
-        return render_config_show(width=width, color_mode=color_mode)
+    show_kw = dict(width=width, color_mode=color_mode, cwd=cwd, transcript_path=transcript_path, session_id=session_id)
+    if not args or args[0].lower() in ("show", "get", "view"):
+        return render_config_show(**show_kw)
     sub = args[0].lower()
     try:
         if sub in ("on", "enable"):
             update_setting("enabled", "true")
-            panel, rc = render_config_show(width=width, color_mode=color_mode)
+            panel, rc = render_config_show(**show_kw)
             return f"☀ Sunbeam enabled.\n{panel}", rc
         if sub in ("off", "disable"):
             update_setting("enabled", "false")
             return "○ Sunbeam paused (fail-open passthrough). Re-enable with `/sunbeam:config on`.", 0
         if sub == "reset":
             reset_config(keep_url=True)
-            panel, rc = render_config_show(width=width, color_mode=color_mode)
+            panel, rc = render_config_show(**show_kw)
             return f"☀ Restored flagship `balanced` defaults (preserved Server URL & API key).\n{panel}", rc
         if sub == "preset":
             if len(args) < 2:
                 return f"Choose a preset: {', '.join(PRESETS)}", 2
             apply_preset(args[1])
-            panel, rc = render_config_show(width=width, color_mode=color_mode)
+            panel, rc = render_config_show(**show_kw)
             return f"☀ Switched preset to `{args[1].lower()}`.\n{panel}", rc
         if sub == "set":
             if len(args) < 3:
@@ -651,11 +745,11 @@ def render_config(
                 ), 2
             k, val, _ = update_setting(args[1], " ".join(args[2:]))
             shown = _mask_key(str(val)) if k == "api_key" else val
-            panel, rc = render_config_show(width=width, color_mode=color_mode)
+            panel, rc = render_config_show(**show_kw)
             return f"☀ Saved `{k}` = `{shown}` ({_config_path()})\n{panel}", rc
         if sub in PRESETS:
             apply_preset(sub)
-            panel, rc = render_config_show(width=width, color_mode=color_mode)
+            panel, rc = render_config_show(**show_kw)
             return f"☀ Switched preset to `{sub}`.\n{panel}", rc
         if len(args) >= 2:
             if forbid_secret_chat and _is_secret_key_alias(args[0]):
@@ -665,7 +759,7 @@ def render_config(
                 ), 2
             k, val, _ = update_setting(args[0], " ".join(args[1:]))
             shown = _mask_key(str(val)) if k == "api_key" else val
-            panel, rc = render_config_show(width=width, color_mode=color_mode)
+            panel, rc = render_config_show(**show_kw)
             return f"☀ Saved `{k}` = `{shown}` ({_config_path()})\n{panel}", rc
     except (ValueError, OSError) as exc:
         return f"Error: {exc}", 2
@@ -892,6 +986,33 @@ def _parse_flag_args(
     return pos, flags
 
 
+def _maybe_reload_or_copy(
+    new_sid: str,
+    *,
+    old_sid: str,
+    summary: str,
+    allow_reload: bool,
+    flags: dict[str, Any],
+) -> dict[str, Any]:
+    cfg, _ = load_effective_config()
+    want_reload = (
+        allow_reload
+        and not bool(flags.get("no-reload"))
+        and (bool(flags.get("reload")) or bool(cfg.get("auto_reload", True)))
+    )
+    copy_fb = bool(cfg.get("copy_resume_cmd", True))
+    if want_reload:
+        return schedule_reload(
+            new_sid,
+            old_session_id=old_sid,
+            summary=summary,
+            allow_shell_wrapper=True,
+            copy_fallback=copy_fb,
+        )
+    copied = copy_to_clipboard(f"/resume {new_sid}") if copy_fb else False
+    return {"scheduled": False, "backend": "none", "in_place": False, "copied": copied, "label": "manual"}
+
+
 def render_shake(
     args: list[str],
     *,
@@ -900,17 +1021,21 @@ def render_shake(
     forbid_in_place: bool = False,
     width: int | None = None,
     color_mode: str = "auto",
+    allow_reload: bool = False,
+    active_session_id: str = "",
 ) -> tuple[str, int]:
     try:
         pos, flags = _parse_flag_args(
             args,
-            bool_flags={"estimate", "fork", "in-place"},
+            bool_flags={"estimate", "fork", "in-place", "reload", "no-reload"},
             val_flags={"keep-turns", "budget", "query"},
         )
     except ValueError as exc:
         return f"Error: {exc}", 2
     if flags.get("help"):
-        return "Usage: sunbeam_cli.py shake [session-uuid] [--estimate|--fork|--in-place] [--keep-turns N] [--budget B] [--query Q]", 0
+        return "Usage: sunbeam_cli.py shake [session-uuid] [--estimate|--fork|--in-place] [--keep-turns N] [--budget B] [--query Q] [--reload|--no-reload]", 0
+    if flags.get("reload") and flags.get("no-reload"):
+        return "Error: --reload and --no-reload cannot be combined.", 2
     if len(pos) > 1:
         return "Error: unexpected extra positional arguments (quote multi-word --query values).", 2
 
@@ -955,12 +1080,27 @@ def render_shake(
     elif _safe_int(res.get("folded_blocks"), 0) == 0:
         lines.extend(b.row_wrap("Result", str(res.get("message") or "Already lean.")))
     else:
+        saved_t = _safe_int(res.get("est_tokens_saved"), 0)
         lines.append(b.row("Folded Blocks", f"{res.get('folded_blocks')} historical tool outputs"))
-        lines.extend(b.row_wrap("Est. Reclaimed", f"~{_fmt_tok(_safe_int(res.get('est_tokens_saved'), 0))} tokens ({res.get('elapsed_ms')} ms)", val_color="green"))
+        lines.extend(b.row_wrap("Est. Reclaimed", f"~{_fmt_tok(saved_t)} tokens ({res.get('elapsed_ms')} ms)", val_color="green"))
         if mode == "fork":
-            lines.extend(b.row_wrap("Forked Session", str(res.get("new_session_id") or "")))
-            lines.append(b.mid("Resume Shaken Session"))
-            lines.extend(b.line_wrap(str(res.get("resume_cmd") or ""), color="cyan"))
+            new_sid = str(res.get("new_session_id") or "")
+            lines.extend(b.row_wrap("Forked Session", new_sid))
+            rel = _maybe_reload_or_copy(
+                new_sid,
+                old_sid=active_session_id or str(res.get("session_id") or ""),
+                summary=f"Sunbeam Shake: {res.get('folded_blocks')} blocks folded (-~{_fmt_tok(saved_t)} tok)",
+                allow_reload=allow_reload,
+                flags=flags,
+            )
+            if rel.get("scheduled"):
+                lines.append(b.mid("Instant Reload"))
+                lines.extend(b.line_wrap(f"Switching now via {rel['label']}...", color="green"))
+            else:
+                lines.append(b.mid("Switch In-Session (Zero Restart)"))
+                suffix = "  (copied — paste + Enter)" if rel.get("copied") else ""
+                lines.extend(b.line_wrap(f"/resume {new_sid}{suffix}", color="cyan"))
+                lines.extend(b.line_wrap(str(res.get("resume_cmd") or ""), color="dim"))
         else:
             lines.extend(b.row_wrap("Undo Backup", "Saved (.jsonl.gz) · restore via `/sunbeam:restore`"))
     lines.append(b.bot())
@@ -983,17 +1123,21 @@ def render_compact(
     cwd: str = "",
     width: int | None = None,
     color_mode: str = "auto",
+    allow_reload: bool = False,
+    active_session_id: str = "",
 ) -> tuple[str, int]:
     try:
         pos, flags = _parse_flag_args(
             args,
-            bool_flags={"keep-history"},
+            bool_flags={"keep-history", "reload", "no-reload"},
             val_flags={"keep-turns", "budget", "query"},
         )
     except ValueError as exc:
         return f"Error: {exc}", 2
     if flags.get("help"):
-        return "Usage: sunbeam_cli.py compact [session-uuid] [--keep-turns N] [--budget B] [--query Q] [--keep-history]", 0
+        return "Usage: sunbeam_cli.py compact [session-uuid] [--keep-turns N] [--budget B] [--query Q] [--keep-history] [--reload|--no-reload]", 0
+    if flags.get("reload") and flags.get("no-reload"):
+        return "Error: --reload and --no-reload cannot be combined.", 2
     if len(pos) > 1:
         return "Error: unexpected extra positional arguments (quote multi-word --query values).", 2
 
@@ -1022,18 +1166,32 @@ def render_compact(
         if kept_turns > 0
         else f"Active goal + verbatim evidence + {res.get('touched_files')} modified files"
     )
+    new_sid = str(res.get("new_session_id") or "")
+    rel = _maybe_reload_or_copy(
+        new_sid,
+        old_sid=active_session_id or str(res.get("session_id") or ""),
+        summary=f"Sunbeam Compact: ~{_fmt_tok(pre_t)} → ~{_fmt_tok(post_t)} tok (-{pct:.0f}% · ~{_fmt_tok(saved_t)} saved)",
+        allow_reload=allow_reload,
+        flags=flags,
+    )
 
     b = _Box(width, color_mode=color_mode)
     lines = [
         b.top("Sunbeam Instant Compact", f"{res.get('elapsed_ms')} ms", badge_color="green"),
         *b.row_wrap("Source Session", str(res.get("session_id") or "")),
-        *b.row_wrap("Compacted Fork", str(res.get("new_session_id") or "")),
+        *b.row_wrap("Compacted Fork", new_sid),
         *b.row_wrap("Context Cut", f"~{_fmt_tok(pre_t)} → ~{_fmt_tok(post_t)} tok (-{pct:.0f}% · ~{_fmt_tok(saved_t)} saved)", val_color="green"),
         *b.row_wrap("Preserved", preserved_s),
-        b.mid("Resume Compacted Session (Original Untouched)"),
-        *b.line_wrap(str(res.get("resume_cmd") or ""), color="cyan"),
-        b.bot(),
     ]
+    if rel.get("scheduled"):
+        lines.append(b.mid("Instant Reload (Original Untouched)"))
+        lines.extend(b.line_wrap(f"Switching now via {rel['label']}...", color="green"))
+    else:
+        lines.append(b.mid("Switch In-Session (Zero Restart)"))
+        suffix = "  (copied — paste + Enter)" if rel.get("copied") else ""
+        lines.extend(b.line_wrap(f"/resume {new_sid}{suffix}", color="cyan"))
+        lines.extend(b.line_wrap(str(res.get("resume_cmd") or ""), color="dim"))
+    lines.append(b.bot())
     return "\n".join(lines), 0
 
 
@@ -1136,14 +1294,18 @@ def render_restore(
     width: int | None = None,
     color_mode: str = "auto",
     forbid_session_id: str = "",
+    active_session_id: str = "",
     forbid_force: bool = False,
+    allow_reload: bool = False,
 ) -> tuple[str, int]:
     try:
-        pos, flags = _parse_flag_args(args, bool_flags={"list", "force"}, val_flags=set())
+        pos, flags = _parse_flag_args(args, bool_flags={"list", "force", "fork", "reload", "no-reload"}, val_flags=set())
     except ValueError as exc:
         return f"Error: {exc}", 2
     if flags.get("help"):
-        return "Usage: sunbeam_cli.py restore [--list | <session-uuid> [--force]]", 0
+        return "Usage: sunbeam_cli.py restore [--list | <session-uuid> [--fork] [--force] [--reload|--no-reload]]", 0
+    if flags.get("reload") and flags.get("no-reload"):
+        return "Error: --reload and --no-reload cannot be combined.", 2
     if len(pos) > 1:
         return "Error: unexpected extra positional arguments.", 2
 
@@ -1165,20 +1327,91 @@ def render_restore(
         return "\n".join(lines), 0
 
     target_sid = pos[0].strip()
-    if forbid_session_id and target_sid.lower() == forbid_session_id.strip().lower():
+    if forbid_session_id and not flags.get("fork") and target_sid.lower() == forbid_session_id.strip().lower():
         return (
-            "Error: cannot restore the currently active live session inside Claude Code. "
-            "Exit this session first, then run `sunbeam_cli.py restore <session-uuid>`."
+            "Error: cannot restore the currently active live session in place. "
+            "Pass `--fork` to restore safely into a resumable fork, or exit first."
         ), 2
     if forbid_force and flags.get("force"):
-        return "Error: --force is disabled inside an active Claude Code chat; exit first to force restore.", 2
+        return "Error: --force is disabled inside an active Claude Code chat; exit first to force in-place restore.", 2
+
+    is_active = bool(active_session_id and target_sid.lower() == active_session_id.strip().lower())
+    use_fork = bool(flags.get("fork")) or is_active
 
     try:
-        res = restore_session(target_sid, force=bool(flags.get("force")))
+        res = restore_session(target_sid, force=bool(flags.get("force")), as_fork=use_fork)
     except Exception as exc:
         return f"Restore failed: {exc}", 1
 
-    return f"☀ Restored session {res['session_id']} ({res['bytes']} bytes verified via SHA-256).", 0
+    dest_sid = str(res.get("new_session_id") or res.get("session_id") or target_sid)
+    rel = _maybe_reload_or_copy(
+        dest_sid,
+        old_sid=active_session_id or target_sid,
+        summary=f"Sunbeam Restored session {dest_sid[:8]}… ({res['bytes']} bytes verified)",
+        allow_reload=allow_reload,
+        flags=flags,
+    )
+    b = _Box(width, color_mode=color_mode)
+    badge = "FORK" if res.get("as_fork") else "IN-PLACE"
+    lines = [
+        b.top("Sunbeam Session Restore", badge, badge_color="green"),
+        *b.row_wrap("Backup Source", str(res["session_id"])),
+        *b.row_wrap("Restored Target", dest_sid),
+        b.row("Integrity", f"● SHA-256 verified ({res['bytes']} bytes)", val_color="green"),
+    ]
+    if rel.get("scheduled"):
+        lines.append(b.mid("Instant Reload"))
+        lines.extend(b.line_wrap(f"Switching now via {rel['label']}...", color="green"))
+    else:
+        lines.append(b.mid("Switch In-Session (Zero Restart)"))
+        suffix = "  (copied — paste + Enter)" if rel.get("copied") else ""
+        lines.extend(b.line_wrap(f"/resume {dest_sid}{suffix}", color="cyan"))
+        lines.extend(b.line_wrap(f"claude --resume {dest_sid}", color="dim"))
+    lines.append(b.bot())
+    return "\n".join(lines), 0
+
+
+def render_reload_cmd(args: list[str], *, width: int | None = None, color_mode: str = "auto") -> tuple[str, int]:
+    sub = args[0].lower() if args else "status"
+    try:
+        if sub == "install":
+            ok, msg = install_shell_wrapper()
+            return (f"☀ {msg}" if ok else f"Error: {msg}"), (0 if ok else 1)
+        if sub == "uninstall":
+            ok, msg = uninstall_shell_wrapper()
+            return (f"☀ {msg}" if ok else f"Error: {msg}"), (0 if ok else 1)
+        if sub == "status":
+            cfg, _ = load_effective_config()
+            be = detect_reload_backend(allow_shell_wrapper=True)
+            wrapped = shell_wrapper_installed()
+            b = _Box(width, color_mode=color_mode)
+            lines = [
+                b.top("Sunbeam Instant Reload", be["kind"].upper(), badge_color="green" if be["kind"] != "none" else "amber"),
+                *b.row_wrap("Active Backend", be["label"], val_color="green" if be["kind"] != "none" else "amber"),
+                *b.row_wrap("Zero-Restart", "● Yes (in-place /resume)" if be["in_place"] else "○ No (shell wrapper or clipboard)"),
+                b.row("Auto-Reload", "● On" if cfg.get("auto_reload", True) else "○ Off"),
+                *b.row_wrap("Replace /compact", "● On" if cfg.get("replace_manual_compact", True) else "○ Off"),
+                *b.row_wrap("Shell Wrapper", "● Installed in rc" if wrapped else "○ Not installed (optional)"),
+                b.mid("Zero-Wrapper Terminals Supported"),
+                *b.line_wrap("Herdr (hc), tmux, Kitty, WezTerm → automatic 0.5s in-place /resume"),
+                b.mid("Optional Shell Wrapper (Ghostty / iTerm2 / Terminal / VS Code)"),
+                *b.line_wrap("/sunbeam:reload install    (adds 1-line source to ~/.zshrc)", color="cyan"),
+                *b.line_wrap("/sunbeam:reload uninstall  (removes cleanly)", color="cyan"),
+                b.bot(),
+            ]
+            return "\n".join(lines), 0
+    except Exception as exc:
+        return f"Error: {exc}", 1
+    return "Usage: sunbeam_cli.py reload [status | install | uninstall]", 2
+
+
+def cmd_reload(args: list[str]) -> int:
+    text, rc = render_reload_cmd(args)
+    if rc == 0:
+        print(text)
+    else:
+        sys.stderr.write(text + "\n")
+    return rc
 
 
 def cmd_restore(args: list[str]) -> int:
@@ -1242,6 +1475,8 @@ def main() -> int:
         return cmd_ui()
     if sub == "statusline":
         return cmd_statusline(sys.argv[2:])
+    if sub == "reload":
+        return cmd_reload(sys.argv[2:])
     if sub == "setup":
         return cmd_setup()
     if sub == "fold" and len(sys.argv) >= 4:
@@ -1255,7 +1490,7 @@ def main() -> int:
     if sub == "restore":
         return cmd_restore(sys.argv[2:])
     sys.stderr.write(
-        "Usage: sunbeam_cli.py status | config [...] | ui | statusline [...] | setup | "
+        "Usage: sunbeam_cli.py status | config [...] | ui | statusline [...] | reload [...] | setup | "
         "fold <file_path> <query> | shake [...] | compact [...] | resume [...] | restore [...]\n"
     )
     return 2

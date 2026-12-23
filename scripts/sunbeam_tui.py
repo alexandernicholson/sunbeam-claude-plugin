@@ -60,6 +60,7 @@ from sunbeam_shake import (  # noqa: E402
     restore_session,
     shake_session,
 )
+from sunbeam_reload import install_shell_wrapper, uninstall_shell_wrapper  # noqa: E402
 from sunbeam_statusline import install_statusline, uninstall_statusline  # noqa: E402
 
 TABS = ("Overview", "Settings", "Actions", "Backups")
@@ -225,6 +226,10 @@ def _tab_items(state: TuiState) -> list[tuple[str, str, Any]]:
         items.append(("Effort", "cycle_effort", None))
         items.append(("Compact Anchor", "toggle_anchor", None))
         items.append(("Exit Auto-Shake", "toggle_shake_exit", None))
+        items.append(("Instant Reload", "toggle_auto_reload", None))
+        items.append(("Replace /compact", "toggle_replace_compact", None))
+        items.append(("Proactive Auto-Compact", "toggle_auto_compact", None))
+        items.append(("Auto-Compact Margin %", "cycle_below_pct", None))
         for t in ALL_TOOLS:
             items.append((f"Tool: {t}", "toggle_tool", t))
         items.append(("Reset to Balanced Defaults", "reset_defaults", None))
@@ -236,6 +241,8 @@ def _tab_items(state: TuiState) -> list[tuple[str, str, Any]]:
             ("Shake Older Tool Outputs (Safe Fork)", "run_shake", None),
             ("Install Live StatusLine (Wraps Existing)", "install_statusline", None),
             ("Uninstall Live StatusLine (Restore Prior)", "uninstall_statusline", None),
+            ("Install Optional Shell Reload Wrapper", "install_reload_wrapper", None),
+            ("Uninstall Optional Shell Reload Wrapper", "uninstall_reload_wrapper", None),
         ]
     return [
         (f"Restore {str(b.get('session_id') or '')}", "restore_backup", str(b.get("session_id") or ""))
@@ -443,6 +450,20 @@ def _draw_settings(
         elif act == "toggle_shake_exit":
             ov_s = f" [{ov['shake_on_exit']}]" if "shake_on_exit" in ov else ""
             row_txt = f"[{'x' if cfg.get('shake_on_exit') else ' '}] Auto-Shake on Exit (≥{_fmt_tok(_safe_int(cfg.get('shake_min_context_tokens'), 80000))} tok){ov_s}"
+        elif act == "toggle_auto_reload":
+            ov_s = f" [{ov['auto_reload']}]" if "auto_reload" in ov else ""
+            row_txt = f"[{'x' if cfg.get('auto_reload', True) else ' '}] Instant In-Place Reload{ov_s}"
+        elif act == "toggle_replace_compact":
+            ov_s = f" [{ov['replace_manual_compact']}]" if "replace_manual_compact" in ov else ""
+            row_txt = f"[{'x' if cfg.get('replace_manual_compact', True) else ' '}] Replace Manual /compact with Sunbeam{ov_s}"
+        elif act == "toggle_auto_compact":
+            ov_s = f" [{ov['auto_compact_proactive']}]" if "auto_compact_proactive" in ov else ""
+            row_txt = f"[{'x' if cfg.get('auto_compact_proactive', True) else ' '}] Proactive Auto-Compact (Stop Hook){ov_s}"
+        elif act == "cycle_below_pct":
+            ov_s = f" [{ov['auto_compact_below_pct']}]" if "auto_compact_below_pct" in ov else ""
+            exp_t = _safe_int(cfg.get("auto_compact_tokens"), 0)
+            exp_note = f" [overridden: {_fmt_tok(exp_t)} tok]" if exp_t > 0 else ""
+            row_txt = f"Auto-Compact Margin: {cfg.get('auto_compact_below_pct', 20)}% below autocompact{exp_note}{ov_s}"
         elif act == "toggle_tool":
             ov_s = f" [{ov['tools']}]" if "tools" in ov else ""
             row_txt = f"[{'x' if pay in tools else ' '}] Fold Tool: {pay}{ov_s}"
@@ -579,6 +600,36 @@ def execute_action(state: TuiState, action: str, payload: Any) -> None:
             state.message = f"Exit auto-shake {'ON' if new_v else 'OFF'}."
             state.message_kind = "ok"
             return
+        if action == "toggle_auto_reload":
+            new_v = not bool(state.cfg.get("auto_reload", True))
+            update_setting("auto_reload", "on" if new_v else "off")
+            state.refresh(probe=False)
+            state.message = f"Instant reload {'ON' if new_v else 'OFF'}."
+            state.message_kind = "ok"
+            return
+        if action == "toggle_replace_compact":
+            new_v = not bool(state.cfg.get("replace_manual_compact", True))
+            update_setting("replace_manual_compact", "on" if new_v else "off")
+            state.refresh(probe=False)
+            state.message = f"Replace manual /compact {'ON' if new_v else 'OFF'}."
+            state.message_kind = "ok"
+            return
+        if action == "toggle_auto_compact":
+            new_v = not bool(state.cfg.get("auto_compact_proactive", True))
+            update_setting("auto_compact_proactive", "on" if new_v else "off")
+            state.refresh(probe=False)
+            state.message = f"Proactive auto-compact {'ON' if new_v else 'OFF'}."
+            state.message_kind = "ok"
+            return
+        if action == "cycle_below_pct":
+            margins = (10, 15, 20, 25, 30)
+            cur = _safe_int(state.cfg.get("auto_compact_below_pct"), 20)
+            nxt = margins[(margins.index(cur) + 1) % len(margins)] if cur in margins else 20
+            update_setting("auto_compact_below_pct", str(nxt))
+            state.refresh(probe=False)
+            state.message = f"Proactive auto-compact set to {nxt}% below autocompact window."
+            state.message_kind = "ok"
+            return
         if action == "toggle_tool":
             cur_tools = list(state.cfg.get("tools") or [])
             t = str(payload)
@@ -605,6 +656,18 @@ def execute_action(state: TuiState, action: str, payload: Any) -> None:
             return
         if action == "uninstall_statusline":
             ok, msg = uninstall_statusline()
+            state.message = msg
+            state.message_kind = "ok" if ok else "err"
+            state.action_output = [msg]
+            return
+        if action == "install_reload_wrapper":
+            ok, msg = install_shell_wrapper()
+            state.message = msg
+            state.message_kind = "ok" if ok else "err"
+            state.action_output = [msg]
+            return
+        if action == "uninstall_reload_wrapper":
+            ok, msg = uninstall_shell_wrapper()
             state.message = msg
             state.message_kind = "ok" if ok else "err"
             state.action_output = [msg]

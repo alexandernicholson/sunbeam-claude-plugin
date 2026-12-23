@@ -25,6 +25,7 @@ Lifecycle hooks (all configurable via `/sunbeam:config` or `SUNBEAM_*` env vars)
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import shlex
@@ -42,6 +43,7 @@ import sunbeam_client  # noqa: E402
 from sunbeam_client import (  # noqa: E402
     _HTTP_OPENER,
     CACHE_DIR,
+    LOCK_DIR,
     MAX_FOLD_RESP_BYTES,
     STATE_DIR,
     STATS_FILE,
@@ -155,15 +157,29 @@ def estimate_context_tokens(event: dict[str, Any]) -> int:
     if not p.is_file():
         return 0
 
+    saw_compact_boundary = False
+    post_boundary_bytes = 0
     for ln in reversed(_tail_lines(p, MAX_USAGE_TAIL_BYTES)):
-        if '"usage"' not in ln:
+        post_boundary_bytes += len(ln) + 1
+        if '"usage"' not in ln and '"compact_boundary"' not in ln:
             continue
         try:
             obj = json.loads(ln)
         except Exception:
             continue
-        if not isinstance(obj, dict):
+        if not isinstance(obj, dict) or obj.get("isSidechain") or obj.get("isApiErrorMessage"):
             continue
+        if obj.get("type") == "system" and obj.get("subtype") == "compact_boundary":
+            saw_compact_boundary = True
+            cm = obj.get("compactMetadata")
+            if isinstance(cm, dict):
+                try:
+                    pt = int(cm.get("postTokens") or 0)
+                    if pt > 0:
+                        return pt
+                except (TypeError, ValueError):
+                    pass
+            break
         msg = obj.get("message") if isinstance(obj.get("message"), dict) else obj
         usage = msg.get("usage")
         if isinstance(usage, dict):
@@ -179,6 +195,8 @@ def estimate_context_tokens(event: dict[str, Any]) -> int:
             if tot > 0:
                 return tot
 
+    if saw_compact_boundary:
+        return max(0, int(post_boundary_bytes / 4.5))
     try:
         return max(0, int(p.stat().st_size / 4.5))
     except OSError:
@@ -526,6 +544,7 @@ _LOCAL_SLASH_PREFIXES = (
     "/sunbeam:shake",
     "/sunbeam:restore",
     "/sunbeam:statusline",
+    "/sunbeam:reload",
 )
 
 
@@ -546,7 +565,7 @@ def _split_local_args(rest: str, *, allow_multiword_query: bool = False) -> list
         if tok == "--query" and i + 1 < len(toks):
             q_words: list[str] = []
             j = i + 1
-            while j < len(toks) and not toks[j].startswith("-"):
+            while j < len(toks) and not toks[j].startswith("--"):
                 q_words.append(toks[j])
                 j += 1
             out.append("--query")
@@ -561,7 +580,7 @@ def _split_local_args(rest: str, *, allow_multiword_query: bool = False) -> list
 
 def _try_local_slash_command(event: dict[str, Any]) -> dict[str, Any] | None:
     """
-    Executes `/sunbeam:{status,config,compact,shake,restore,statusline}` 100% locally in Python
+    Executes `/sunbeam:{status,config,compact,shake,restore,statusline,reload}` 100% locally in Python
     via `UserPromptSubmit` (`continue: false`) — ZERO LLM API calls, ZERO tokens burned,
     ZERO Bash tool-call noise, and works even at 100% full context using exact `transcript_path`!
     Always fails CLOSED (never forwards raw slash-command args to the remote LLM on error).
@@ -593,21 +612,45 @@ def _try_local_slash_command(event: dict[str, Any]) -> dict[str, Any] | None:
         sid = str(event.get("session_id") or "")
         box_w = sunbeam_cli.get_panel_width(gutter=8)
         if sub == "status":
-            text, _ = sunbeam_cli.render_status(width=box_w, color_mode="never", cwd=cwd)
+            text, _ = sunbeam_cli.render_status(width=box_w, color_mode="never", cwd=cwd, transcript_path=tp, session_id=sid)
         elif sub == "config":
-            text, _ = sunbeam_cli.render_config(args, width=box_w, color_mode="never", forbid_secret_chat=True)
+            text, _ = sunbeam_cli.render_config(
+                args, width=box_w, color_mode="never", forbid_secret_chat=True, cwd=cwd, transcript_path=tp, session_id=sid
+            )
         elif sub == "compact":
-            text, _ = sunbeam_cli.render_compact(args, default_transcript=tp, cwd=cwd, width=box_w, color_mode="never")
+            text, _ = sunbeam_cli.render_compact(
+                args,
+                default_transcript=tp,
+                cwd=cwd,
+                width=box_w,
+                color_mode="never",
+                allow_reload=True,
+                active_session_id=sid,
+            )
         elif sub == "shake":
             text, _ = sunbeam_cli.render_shake(
-                args, default_transcript=tp, cwd=cwd, forbid_in_place=True, width=box_w, color_mode="never"
+                args,
+                default_transcript=tp,
+                cwd=cwd,
+                forbid_in_place=True,
+                width=box_w,
+                color_mode="never",
+                allow_reload=True,
+                active_session_id=sid,
             )
         elif sub == "restore":
             text, _ = sunbeam_cli.render_restore(
-                args, width=box_w, color_mode="never", forbid_session_id=sid, forbid_force=True
+                args,
+                width=box_w,
+                color_mode="never",
+                active_session_id=sid,
+                forbid_force=True,
+                allow_reload=True,
             )
         elif sub == "statusline":
             text, _ = sunbeam_cli.render_statusline_cmd(args, width=box_w, color_mode="never")
+        elif sub == "reload":
+            text, _ = sunbeam_cli.render_reload_cmd(args, width=box_w, color_mode="never")
         else:
             return None
         return {"continue": False, "stopReason": f"\n{text}"}
@@ -812,29 +855,89 @@ def handle_post_tool(event: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
-def handle_pre_compact(event: dict[str, Any]) -> None:
-    """Distills verbatim high-signal evidence lines from `transcript_path` before compaction."""
+def handle_pre_compact(event: dict[str, Any]) -> int:
+    """
+    Handles Claude Code `PreCompact`:
+      - On `trigger == "manual"` with `replace_manual_compact` + `auto_reload` enabled AND a live
+        reload backend (`hc`/`tmux`/`kitty`/`wezterm` or opt-in shell wrapper), runs Sunbeam Instant
+        Compact, schedules an instant in-place switch, and returns exit code `2` to block Claude's
+        lossy LLM compaction cleanly! Fails open (`return 0`) on any error.
+      - Otherwise (including `trigger == "auto"` so in-flight turns are never interrupted), distills
+        verbatim high-signal evidence lines for re-injection via `SessionStart:compact`.
+    """
     cfg, _ = load_effective_config()
-    if not cfg.get("enabled", True) or not cfg.get("compact_anchor", True):
-        return
+    if not cfg.get("enabled", True):
+        return 0
     session_id = str(event.get("session_id") or "")
-    if not session_id:
-        return
+    tp = event.get("transcript_path")
+    trigger = str(event.get("trigger") or "").strip().lower()
+    custom_inst = str(event.get("custom_instructions") or "").strip()
+
+    if (
+        trigger == "manual"
+        and cfg.get("replace_manual_compact", True)
+        and cfg.get("auto_reload", True)
+        and isinstance(tp, str)
+        and tp.strip()
+        and Path(tp).is_file()
+    ):
+        try:
+            from sunbeam_reload import detect_reload_backend, schedule_reload  # noqa: E402
+            from sunbeam_shake import compact_session  # noqa: E402
+
+            backend = detect_reload_backend(allow_shell_wrapper=True)
+            if backend["kind"] != "none":
+                res = compact_session(
+                    Path(tp),
+                    query=custom_inst,
+                    timeout_total_s=60.0,
+                )
+                pre_t = int(res.get("pre_tokens") or 0)
+                chain_t = int(res.get("chain_msg_tokens") or pre_t)
+                post_t = int(res.get("post_tokens") or 0)
+                new_sid = str(res.get("new_session_id") or "")
+                if res.get("ok") and new_sid and post_t < chain_t:
+                    saved = max(0, pre_t - post_t)
+                    pct = (100.0 * saved / pre_t) if pre_t > 0 else 0.0
+                    summary = (
+                        f"Sunbeam Instant Compact: ~{pre_t / 1000.0:.1f}k → ~{post_t / 1000.0:.1f}k tok "
+                        f"(-{pct:.0f}% · ~{saved / 1000.0:.1f}k saved)"
+                    )
+                    rel = schedule_reload(
+                        new_sid,
+                        old_session_id=session_id,
+                        summary=summary,
+                        allow_shell_wrapper=True,
+                        copy_fallback=False,
+                    )
+                    if rel.get("scheduled"):
+                        sys.stderr.write(f"☀ {summary} · switching via {rel['label']} (/resume {new_sid})...\n")
+                        return 2
+                # Clean up unused fork if we didn't switch into it
+                fp = res.get("fork_path")
+                if isinstance(fp, str) and fp:
+                    try:
+                        Path(fp).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        except Exception as exc:
+            _debug(cfg, f"manual pre-compact replace fail-open: {request_error(exc)}")
+
+    if not cfg.get("compact_anchor", True) or not session_id:
+        return 0
     try:
         _compact_anchor_path(session_id).unlink(missing_ok=True)
     except OSError:
         pass
 
-    tp = event.get("transcript_path")
     if not isinstance(tp, str) or not tp.strip():
-        return
-    # Cap PreCompact anchor input to 24k chars (~6k tok) so it always finishes well inside the 25s hook timeout
+        return 0
+    # Cap PreCompact anchor input to 24k chars (~6k tok) so it always finishes well inside hook timeout
     doc, latest_user = extract_transcript_lines(tp, max_chars=24_000)
     if not doc or (len(doc.splitlines()) < 20 and len(doc) < 3000):
-        return
+        return 0
 
     user_prompt = _load_session_prompt(session_id) or latest_user
-    custom_inst = str(event.get("custom_instructions") or "").strip()
     q_parts = [p for p in (custom_inst, user_prompt) if p]
     q_parts.append(
         "Preserve exact file paths, function/class definitions, key decisions, errors, stack traces, and active edits."
@@ -855,13 +958,13 @@ def handle_pre_compact(event: dict[str, Any]) -> None:
         )
     except Exception as exc:
         _debug(cfg, f"pre-compact fail-open: {request_error(exc)}")
-        return
+        return 0
 
     if not isinstance(res, dict):
-        return
+        return 0
     folded = res.get("folded_document")
     if not isinstance(folded, str) or not folded.strip():
-        return
+        return 0
     max_chars = int(cfg.get("compact_max_chars", 18000))
     if len(folded) > max_chars:
         cut = folded.rfind("\n", 0, max_chars)
@@ -890,6 +993,124 @@ def handle_pre_compact(event: dict[str, Any]) -> None:
             "tokens_in": int(res.get("tokens_in") or 0),
             "cached_tokens": int(res.get("cached_tokens") or 0),
         })
+    return 0
+
+
+def handle_stop(event: dict[str, Any]) -> dict[str, Any] | None:
+    """
+    Proactive Sunbeam compaction at a clean turn boundary (`Stop` hook):
+      - Fires ONLY when context reaches `auto_compact_below_pct`% below Claude Code's autocompact
+        window (default: 20% below, user-configurable anytime) AND a zero-restart Tier-1 in-place
+        backend (`hc`/`tmux`/`kitty`/`wezterm`) is active.
+      - Fast path (<5ms) when below threshold, disabled, or no in-place backend.
+      - Protected by `stop_hook_active`, a 180s per-session cooldown (flock-protected + seeded on
+        the new fork), and a >=12% / >=15k message-token minimum savings guard.
+    """
+    if event.get("stop_hook_active"):
+        return None
+    cfg, _ = load_effective_config()
+    if not cfg.get("enabled", True) or not cfg.get("auto_compact_proactive", True) or not cfg.get("auto_reload", True):
+        return None
+    tp = str(event.get("transcript_path") or "").strip()
+    session_id = str(event.get("session_id") or "").strip()
+    cwd = str(event.get("cwd") or "").strip()
+    if not tp or not session_id or not Path(tp).is_file():
+        return None
+
+    from sunbeam_reload import (  # noqa: E402
+        compute_auto_compact_threshold,
+        detect_reload_backend,
+        schedule_reload,
+    )
+
+    backend = detect_reload_backend(allow_shell_wrapper=False)
+    if not backend.get("in_place"):
+        return None
+
+    thresh = compute_auto_compact_threshold(cfg, cwd=cwd, transcript_path=tp, session_id=session_id)
+    trigger_tok = int(thresh.get("trigger_tokens") or 0)
+    if trigger_tok <= 0:
+        return None
+
+    cur_tok = estimate_context_tokens(event)
+    if cur_tok < trigger_tok:
+        return None
+
+    cd_path = STATE_DIR / f"autocompact_cd_{session_hash(session_id)}.json"
+    cd_lock_fd = -1
+    try:
+        if ensure_secure_dir(LOCK_DIR):
+            cd_lock = LOCK_DIR / f"ac_{session_hash(session_id)}.lock"
+            cd_lock_fd = os.open(str(cd_lock), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            fcntl.flock(cd_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        if cd_lock_fd >= 0:
+            try:
+                os.close(cd_lock_fd)
+            except OSError:
+                pass
+        return None
+
+    try:
+        if _read_secure(cd_path, max_age_s=180.0):
+            return None
+        _write_secure(cd_path, json.dumps({"ts": time.time(), "cur_tok": cur_tok, "trigger_tok": trigger_tok}))
+    finally:
+        if cd_lock_fd >= 0:
+            try:
+                fcntl.flock(cd_lock_fd, fcntl.LOCK_UN)
+                os.close(cd_lock_fd)
+            except OSError:
+                pass
+
+    try:
+        from sunbeam_shake import compact_session  # noqa: E402
+
+        res = compact_session(Path(tp), timeout_total_s=60.0)
+        pre_t = int(res.get("pre_tokens") or 0)
+        chain_t = int(res.get("chain_msg_tokens") or 0)
+        post_t = int(res.get("post_tokens") or 0)
+        new_sid = str(res.get("new_session_id") or "")
+        fork_path = res.get("fork_path")
+        # Evaluate savings strictly on message-content tokens (excludes fixed system prompt overhead!)
+        msg_saved = max(0, chain_t - post_t)
+        msg_pct = (100.0 * msg_saved / chain_t) if chain_t > 0 else 0.0
+        if not (res.get("ok") and new_sid and msg_saved >= 15_000 and msg_pct >= 12.0):
+            if isinstance(fork_path, str) and fork_path:
+                try:
+                    Path(fork_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return None
+        saved_disp = max(0, pre_t - post_t)
+        pct_disp = (100.0 * saved_disp / pre_t) if pre_t > 0 else 0.0
+        summary = (
+            f"Sunbeam Proactive Compact: ~{pre_t / 1000.0:.1f}k → ~{post_t / 1000.0:.1f}k tok "
+            f"(-{pct_disp:.0f}% · ~{saved_disp / 1000.0:.1f}k saved)"
+        )
+        rel = schedule_reload(
+            new_sid,
+            old_session_id=session_id,
+            summary=summary,
+            allow_shell_wrapper=False,
+            copy_fallback=False,
+        )
+        if not rel.get("scheduled"):
+            if isinstance(fork_path, str) and fork_path:
+                try:
+                    Path(fork_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return None
+        # Seed cooldown on the new fork too so chained Stop events never immediately re-compact
+        _write_secure(
+            STATE_DIR / f"autocompact_cd_{session_hash(new_sid)}.json",
+            json.dumps({"ts": time.time(), "cur_tok": post_t, "trigger_tok": trigger_tok}),
+        )
+        return {"systemMessage": f"☀ {summary} · switching via {rel['label']} (/resume {new_sid})..."}
+    except Exception as exc:
+        _debug(cfg, f"proactive stop auto-compact fail-open: {request_error(exc)}")
+        return None
 
 
 def handle_post_compact(event: dict[str, Any]) -> str | None:
@@ -991,6 +1212,16 @@ def handle_session_end(event: dict[str, Any]) -> bool:
     if not cfg.get("enabled", True) or not cfg.get("shake_on_exit", True):
         return False
 
+    if session_id:
+        try:
+            from sunbeam_reload import is_reload_handoff_active  # noqa: E402
+
+            if is_reload_handoff_active(session_id):
+                _debug(cfg, f"skip exit-shake on reload handoff for {session_id}")
+                return False
+        except Exception:
+            pass
+
     reason = str(event.get("reason") or "").strip().lower()
     if reason not in _TRUE_EXIT_REASONS:
         return False
@@ -1028,7 +1259,11 @@ def main() -> int:
             if out is not None:
                 sys.stdout.write(json.dumps(out))
         elif mode == "pre-compact":
-            handle_pre_compact(event)
+            return handle_pre_compact(event)
+        elif mode == "stop":
+            out = handle_stop(event)
+            if out is not None:
+                sys.stdout.write(json.dumps(out))
         elif mode == "post-compact":
             anchor = handle_post_compact(event)
             if anchor:
