@@ -312,7 +312,8 @@ class TestSunbeamShakeAndCompact(unittest.TestCase):
         # u2_tr is superseded by later Edit on `/repo/app/cache.py` -> collapsed in 0ms AND toolUseResult mirrored!
         u2_row = by_uuid[self.ids["u2_tr"]]
         folded_val = u2_row["message"]["content"][0]["content"]
-        self.assertTrue(folded_val.startswith("[Sunbeam · Shake · Superseded Read(cache.py)"))
+        self.assertTrue(folded_val.startswith("[superseded Read(cache.py)"))
+        self.assertNotIn("[Sunbeam ·", folded_val)
         self.assertEqual(res.get("superseded_blocks"), 1)
         self.assertEqual(u2_row["toolUseResult"]["file"]["content"], folded_val)
 
@@ -373,29 +374,32 @@ class TestSunbeamShakeAndCompact(unittest.TestCase):
                 new_sid = res["new_session_id"]
                 rows = [json.loads(ln) for ln in fork_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
 
-                # Verify compact_boundary + isCompactSummary + remapped tail + last-prompt
+                # Verify omp-style native message pruning: compact_boundary + native kept turns + remapped tail + last-prompt
+                # (ZERO synthetic isCompactSummary wall, ZERO [Sunbeam Verbatim Evidence] or debug score headers!)
                 boundaries = [r for r in rows if r.get("type") == "system" and r.get("subtype") == "compact_boundary"]
                 summaries = [r for r in rows if r.get("isCompactSummary") is True]
                 self.assertEqual(len(boundaries), 1)
-                self.assertEqual(len(summaries), 1)
+                self.assertEqual(len(summaries), 0)
                 self.assertIsNone(boundaries[0]["parentUuid"])
-                self.assertEqual(summaries[0]["parentUuid"], boundaries[0]["uuid"])
-                self.assertIn("/repo/app/cache.py", summaries[0]["message"]["content"])
-                self.assertIn("[Sunbeam Verbatim Evidence]", summaries[0]["message"]["content"])
+                fork_txt = fork_path.read_text(encoding="utf-8")
+                self.assertIn("/repo/app/cache.py", fork_txt)
+                self.assertNotIn("[Sunbeam Verbatim Evidence]", fork_txt)
+                self.assertNotIn("(verbatim · score", fork_txt)
 
                 # Active chain walks from last-prompt leaf cleanly back to compact_boundary
                 chain, b_idx = sunbeam_shake._extract_active_chain(rows)
                 self.assertIsNotNone(b_idx)
                 self.assertEqual(rows[b_idx]["uuid"], boundaries[0]["uuid"])
-                # boundary + summary + preserved recent turn (3 rows: user, assistant, tool_result) = 5 rows
-                self.assertEqual(len(chain), 5)
+                # boundary + native pruned Turn 1 rows + preserved recent Turn 2 rows (at least 4 rows)
+                self.assertGreaterEqual(len(chain), 5)
+                self.assertEqual(rows[chain[1]]["type"], "user")
                 self.assertEqual(rows[-1]["type"], "last-prompt")
                 self.assertEqual(rows[-1]["leafUuid"], rows[chain[-1]]["uuid"])
                 self.assertEqual(rows[-1]["sessionId"], new_sid)
 
                 # Verify sourceToolAssistantUUID was remapped to the new assistant UUID in preserved tail
-                tail_asst = rows[chain[3]]
-                tail_tr = rows[chain[4]]
+                tail_asst = rows[chain[-2]]
+                tail_tr = rows[chain[-1]]
                 self.assertEqual(tail_tr["sourceToolAssistantUUID"], tail_asst["uuid"])
 
     def test_path_traversal_symlink_and_subagent_rejected(self):
@@ -459,8 +463,8 @@ class TestSunbeamShakeAndCompact(unittest.TestCase):
         self.assertEqual(res["preserved_turns"], 1)
         rows = [json.loads(ln) for ln in Path(res["fork_path"]).read_text(encoding="utf-8").splitlines() if ln.strip()]
         chain, _ = sunbeam_shake._extract_active_chain(rows)
-        # boundary + summary + 3 rows of preserved turn = 5 rows
-        self.assertEqual(len(chain), 5)
+        # boundary + native pruned Turn 1 rows + 3 rows of preserved recent turn
+        self.assertGreaterEqual(len(chain), 5)
 
         # 2. Stale `last-prompt` followed by a newer trailing turn must NOT drop the trailing turn!
         stale_sid = str(uuid.uuid4())

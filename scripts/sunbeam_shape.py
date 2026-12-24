@@ -509,6 +509,8 @@ def format_json_for_model(raw_text: str, *, min_chars: int = 6000) -> str | None
     try:
         parsed = json.loads(s)
         if isinstance(parsed, list) and len(parsed) >= 12:
+            if len(parsed) > 20_000 and all(not isinstance(x, (dict, list)) for x in parsed[:64]):
+                return None
             formatted = "\n".join(_format_json_array_one_per_line(parsed))
         elif isinstance(parsed, dict) and any(isinstance(v, list) and len(v) >= 12 for v in parsed.values()):
             lines_out = ["{"]
@@ -516,19 +518,33 @@ def format_json_for_model(raw_text: str, *, min_chars: int = 6000) -> str | None
             for idx, (k, v) in enumerate(items):
                 comma = "," if idx + 1 < len(items) else ""
                 k_json = json.dumps(k, ensure_ascii=False)
-                if isinstance(v, list) and len(v) >= 12:
+                is_huge_prim_list = (
+                    isinstance(v, list)
+                    and len(v) > 20_000
+                    and all(not isinstance(x, (dict, list)) for x in v[:64])
+                )
+                if isinstance(v, list) and len(v) >= 12 and not is_huge_prim_list:
                     arr_lines = _format_json_array_one_per_line(v, indent="  ")
                     lines_out.append(f"  {k_json}: {arr_lines[0].lstrip()}")
                     lines_out.extend(arr_lines[1:-1])
                     lines_out.append(f"{arr_lines[-1]}{comma}")
                 else:
                     v_compact = json.dumps(v, ensure_ascii=False, separators=(",", ":"))
-                    lines_out.append(f"  {k_json}: {v_compact}{comma}")
+                    if len(v_compact) > 1600 and isinstance(v, (dict, list)) and not is_huge_prim_list:
+                        p_lines = split_lines_lf(json.dumps(v, indent=2, ensure_ascii=False))
+                        lines_out.append(f"  {k_json}: {p_lines[0]}")
+                        for j, pl in enumerate(p_lines[1:], 1):
+                            suf = comma if j + 1 == len(p_lines) else ""
+                            lines_out.append(f"  {pl}{suf}")
+                    else:
+                        lines_out.append(f"  {k_json}: {v_compact}{comma}")
             lines_out.append("}")
             formatted = "\n".join(lines_out)
         else:
             formatted = json.dumps(parsed, indent=2, ensure_ascii=False)
     except (ValueError, TypeError, RecursionError):
+        return None
+    if len(formatted) > min(8 * 1024 * 1024, max(len(s) * 4, 256 * 1024)):
         return None
     return formatted if len(split_lines_lf(formatted)) >= 14 else None
 
@@ -599,7 +615,11 @@ def restore_structural_headers(
 
 
 def _cap_pathological_line(ln: str, max_line_chars: int, spill_path: str, orig_line_no: int | None) -> tuple[str, bool]:
-    if max_line_chars < 400 or len(ln) <= max_line_chars or ln.startswith("[Sunbeam ·") or ln.startswith("... ["):
+    if (
+        max_line_chars < 400
+        or len(ln) <= max_line_chars
+        or ln.startswith(("[Sunbeam ·", "[showing ", "[... ", "[omitted ", "[superseded ", "[capped ", "... ["))
+    ):
         return ln, False
     keep_head = max(200, max_line_chars - 120)
     extra = len(ln) - keep_head
@@ -680,8 +700,10 @@ def render_masked_lines(
             s_off = start_line + i
             if spill_path:
                 out.append(f"... [{count} lines folded · Read({spill_path}, offset={s_off}, limit={count})] ...")
-            else:
+            elif include_line_numbers:
                 out.append(f"... [{count} lines folded · lines {s_off}-{s_off + count - 1}] ...")
+            else:
+                out.append(f"... [{count} lines folded] ...")
             i = j
     return "\n".join(out), shown, hidden
 

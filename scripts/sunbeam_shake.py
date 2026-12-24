@@ -57,6 +57,7 @@ from sunbeam_client import (  # noqa: E402
     safe_input_summary,
     sanitize_url_for_query,
     session_hash,
+    split_lines_lf,
     strip_control,
     write_secure,
 )
@@ -1094,19 +1095,14 @@ def shake_session(
                 folded, n_kept = render_low_conf_preview(c["raw_text"].splitlines(), res, use_budget)
                 tier = "preview"
 
-            comp_pct = max(0.0, round(100.0 * (1.0 - (min(n_kept, n_lines) / max(n_lines, 1))), 1))
             if tier == "no_hits":
                 out_text = (
-                    f"[Sunbeam · Shake · {c['tool_name']} · 0/{n_lines} relevant lines · "
-                    f"{effort} · {lat_ms:.0f}ms]"
+                    f"[no matching lines in {n_lines}-line {c['tool_name']} output "
+                    f"— call sunbeam_recall(query) to inspect]"
                 )
             else:
-                tier_tag = f" · {tier}" if tier != "hit" else ""
-                banner = (
-                    f"[Sunbeam · Shake · {c['tool_name']} · {n_kept}/{n_lines} lines (-{comp_pct:.1f}%)"
-                    f"{tier_tag} · {effort} · {lat_ms:.0f}ms]"
-                )
-                out_text = f"{banner}\n{folded}"
+                omitted_n = max(1, n_lines - n_kept)
+                out_text = f"{folded}\n[... {omitted_n} lines omitted — call sunbeam_recall(query) to recover]"
 
             if len(out_text) >= int(len(c["raw_text"]) * 0.90):
                 return c, None, 0, lat_ms, ""
@@ -1117,8 +1113,8 @@ def shake_session(
         for c in sup_cands:
             fp_disp = strip_control(os.path.basename(c.get("file_path") or ""))[:120] or "file"
             out_text = (
-                f"[Sunbeam · Shake · Superseded Read({fp_disp}) · "
-                f"{c['n_lines']} lines omitted ({c['superseded_reason']}) · 0ms]"
+                f"[superseded Read({fp_disp}) ({c['superseded_reason']}) "
+                f"— call sunbeam_recall(query) to recover]"
             )
             if len(out_text) < int(len(c["raw_text"]) * 0.90):
                 results.append((c, out_text, 0, 0.0, ""))
@@ -1354,14 +1350,42 @@ def _split_lines_into_chunks(text: str, max_chunk_chars: int = 100_000) -> list[
     return chunks
 
 
-def _cap_compact_blob_lines(text: str, max_line: int = 4000) -> str:
-    """Caps only pathological >4,000-char single-line blobs (base64/minified pastes) inside history."""
-    if len(text) <= max_line:
+def _trim_to_line_boundary(text: str, max_chars: int) -> str:
+    """Truncates `text` to `<= max_chars` cleanly on a line boundary whenever possible."""
+    if len(text) <= max_chars:
+        return text
+    cut = text.rfind("\n", 0, max_chars)
+    if cut > max_chars // 2:
+        return text[:cut]
+    return text[:max_chars]
+
+
+def _cap_compact_blob_lines(text: str, max_line_chars: int = 4000, *, block_cap: int | None = None) -> str:
+    """
+    Pretty-prints valid compact single-line JSON on the unclipped string first (so JSON fields
+    are scored, never truncated mid-object), optionally slices to `block_cap` on a line boundary,
+    then caps only genuinely unbreakable single-line blobs (>4,000 chars/line, e.g. base64/minified JS).
+    """
+    if len(text) > max_line_chars:
+        try:
+            from sunbeam_shape import format_json_for_model  # noqa: E402
+
+            pretty = format_json_for_model(text, min_chars=max_line_chars)
+            if pretty is not None:
+                text = pretty
+        except Exception:
+            pass
+    if block_cap is not None and len(text) > block_cap:
+        text = _trim_to_line_boundary(text, block_cap)
+    if len(text) <= max_line_chars:
         return text
     out: list[str] = []
-    for ln in text.splitlines():
-        if len(ln) > max_line:
-            out.append(ln[:max_line] + f" … [+{len(ln) - max_line} chars omitted]")
+    head_n = max(200, int(max_line_chars * 0.75))
+    tail_n = max(100, max_line_chars - head_n)
+    for ln in split_lines_lf(text):
+        if len(ln) > max_line_chars:
+            omitted_c = len(ln) - head_n - tail_n
+            out.append(f"{ln[:head_n]} … [+{omitted_c} chars omitted] … {ln[-tail_n:]}")
         else:
             out.append(ln)
     return "\n".join(out)
@@ -1426,17 +1450,21 @@ def _extract_pre_tail_turns(
     turns: list[dict[str, Any]] = []
     regions: list[dict[str, Any]] = []
     cur_lines: list[str] = []
+    cur_row_indices: list[int] = []
+    cur_raw_chars = 0
     cur_title = ""
     cur_tools: list[str] = []
-    cur_asst_tail = ""
     cur_has_edit = False
+    cur_has_error = False
     cur_is_summary = False
     msg_region_lines: list[str] = []
+    msg_region_text_refs: list[tuple[int, int | None]] = []
+    msg_region_raw_chars = 0
     msg_region_has_edit = False
     msg_region_is_summary = False
 
     def _flush_msg_region() -> None:
-        nonlocal msg_region_lines, msg_region_has_edit, msg_region_is_summary
+        nonlocal msg_region_lines, msg_region_text_refs, msg_region_raw_chars, msg_region_has_edit, msg_region_is_summary
         if not msg_region_lines:
             return
         full_t = "\n".join(msg_region_lines)
@@ -1449,19 +1477,24 @@ def _extract_pre_tail_turns(
                 "kind": "summary" if msg_region_is_summary else "message",
                 "title": title_s,
                 "full_text": full_t,
+                "raw_chars": max(len(full_t), msg_region_raw_chars),
                 "item_text": full_t[:12_000],
+                "text_refs": list(msg_region_text_refs),
                 "has_edit": msg_region_has_edit,
+                "is_error": False,
                 "is_prior_summary": msg_region_is_summary,
             }
         )
         msg_region_lines = []
+        msg_region_text_refs = []
+        msg_region_raw_chars = 0
         msg_region_has_edit = False
         msg_region_is_summary = False
 
     def _flush_turn() -> None:
-        nonlocal cur_lines, cur_title, cur_tools, cur_asst_tail, cur_has_edit, cur_is_summary
+        nonlocal cur_lines, cur_row_indices, cur_raw_chars, cur_title, cur_tools, cur_has_edit, cur_has_error, cur_is_summary
         _flush_msg_region()
-        if not cur_lines:
+        if not cur_lines and not cur_row_indices:
             return
         idx = len(turns)
         full_text = "\n".join(cur_lines)
@@ -1480,30 +1513,41 @@ def _extract_pre_tail_turns(
                 "kind": "summary" if cur_is_summary else "turn",
                 "title": title,
                 "full_text": full_text,
+                "raw_chars": max(len(full_text), cur_raw_chars),
                 "digest": rich_digest[:4000],
                 "item_text": rich_digest[:4000],
+                "row_indices": list(cur_row_indices),
                 "has_edit": cur_has_edit,
+                "is_error": cur_has_error,
                 "is_prior_summary": cur_is_summary,
             }
         )
         cur_lines = []
+        cur_row_indices = []
+        cur_raw_chars = 0
         cur_title = ""
         cur_tools = []
-        cur_asst_tail = ""
         cur_has_edit = False
+        cur_has_error = False
         cur_is_summary = False
 
     # Keep track of pending tool_use call lines by id so tool_use + tool_result stay paired in 1 region!
-    pending_tool_hdr: dict[str, tuple[str, str, bool]] = {}
+    pending_tool_hdr: dict[str, tuple[str, str, str, bool]] = {}
 
     for r_idx in pre_chain:
         r = rows[r_idx]
         rtype = r.get("type")
-        if rtype not in ("user", "assistant") or r.get("isMeta") or r.get("isSidechain"):
+        if r.get("isSidechain"):
             continue
-        hp = _is_human_prompt_row(r)
-        if hp and cur_lines:
+        if rtype == "system" and r.get("subtype") == "compact_boundary":
+            continue
+        hp = _is_human_prompt_row(r) if rtype == "user" else ""
+        if hp and (cur_lines or cur_row_indices):
             _flush_turn()
+        if rtype in ("user", "assistant", "attachment", "system"):
+            cur_row_indices.append(r_idx)
+        if rtype not in ("user", "assistant") or r.get("isMeta"):
+            continue
         if hp:
             cur_title = hp[:160]
         if r.get("isCompactSummary"):
@@ -1518,24 +1562,28 @@ def _extract_pre_tail_turns(
         # No artificial 2k/3k pre-chopping: preserve up to 64k chars per block so Sunbeam sees full traces/diffs!
         block_cap = max(summary_cap, 64_000)
         if isinstance(c, str) and c.strip():
-            txt = _cap_compact_blob_lines(c.strip()[:block_cap])
+            raw_c_s = c.strip()
+            txt = _cap_compact_blob_lines(raw_c_s, block_cap=block_cap)
             ln_s = f"[{role}] {txt}"
             cur_lines.append(ln_s)
+            cur_raw_chars += len(raw_c_s)
             msg_region_lines.append(ln_s)
-            if role == "ASSISTANT":
-                cur_asst_tail = txt[-220:]
+            msg_region_raw_chars += len(raw_c_s)
+            msg_region_text_refs.append((r_idx, None))
         elif isinstance(c, list):
-            for blk in c:
+            for b_idx, blk in enumerate(c):
                 if not isinstance(blk, dict):
                     continue
                 bt = blk.get("type")
                 if bt == "text" and isinstance(blk.get("text"), str) and blk["text"].strip():
-                    txt = _cap_compact_blob_lines(blk["text"].strip()[:block_cap])
+                    raw_b_s = blk["text"].strip()
+                    txt = _cap_compact_blob_lines(raw_b_s, block_cap=block_cap)
                     ln_s = f"[{role}] {txt}"
                     cur_lines.append(ln_s)
+                    cur_raw_chars += len(raw_b_s)
                     msg_region_lines.append(ln_s)
-                    if role == "ASSISTANT":
-                        cur_asst_tail = txt[-220:]
+                    msg_region_raw_chars += len(raw_b_s)
+                    msg_region_text_refs.append((r_idx, b_idx))
                 elif bt == "tool_use":
                     tid = str(blk.get("id") or "")
                     tname = str(blk.get("name") or "")
@@ -1558,7 +1606,7 @@ def _extract_pre_tail_turns(
                     tu_line = f"[TOOL_USE {tname}] {_tool_input_summary(tname, tin).replace(chr(10), ' | ')[:600]}"
                     cur_lines.append(tu_line)
                     if tid:
-                        pending_tool_hdr[tid] = (short_tag, tu_line, is_ed)
+                        pending_tool_hdr[tid] = (short_tag, tu_line, tname, is_ed)
                     else:
                         msg_region_lines.append(tu_line)
                 elif bt == "tool_result":
@@ -1577,15 +1625,17 @@ def _extract_pre_tail_turns(
                     if ok_t:
                         joined = "\n".join(s for _, s in segs).strip()
                         if joined:
-                            if blk.get("is_error") and not cur_asst_tail:
-                                cur_asst_tail = "ERROR: " + strip_control(joined)[:160]
-                            tr_txt = _cap_compact_blob_lines(joined[:block_cap])
+                            if blk.get("is_error"):
+                                cur_has_error = True
+                            tr_txt = _cap_compact_blob_lines(joined, block_cap=block_cap)
                             tr_line = f"[TOOL_RESULT] {tr_txt}"
                             cur_lines.append(tr_line)
+                            cur_raw_chars += len(joined)
                             # Large tool_results (>=600 chars) become their own independent scorable region!
                             if len(tr_txt) >= 600:
                                 _flush_msg_region()
                                 tag_s = hdr_info[0] if hdr_info else "Tool"
+                                tname_s = hdr_info[2] if hdr_info else "Tool"
                                 full_reg = f"{hdr_info[1]}\n{tr_line}" if hdr_info else tr_line
                                 regions.append(
                                     {
@@ -1593,9 +1643,17 @@ def _extract_pre_tail_turns(
                                         "turn_num": len(turns) + 1,
                                         "kind": "tool",
                                         "title": f"{tag_s}"[:120],
+                                        "tool_tag": tag_s,
+                                        "tool_name": tname_s,
+                                        "tool_use_id": tid,
+                                        "is_error": bool(blk.get("is_error")),
+                                        "row_idx": r_idx,
+                                        "blk_idx": b_idx,
+                                        "raw_text": joined,
+                                        "raw_chars": len(joined),
                                         "full_text": full_reg,
                                         "item_text": full_reg[:12_000],
-                                        "has_edit": bool(hdr_info[2]) if hdr_info else False,
+                                        "has_edit": bool(hdr_info[3]) if hdr_info else False,
                                         "is_prior_summary": False,
                                     }
                                 )
@@ -1603,6 +1661,7 @@ def _extract_pre_tail_turns(
                                 if hdr_info:
                                     msg_region_lines.append(hdr_info[1])
                                 msg_region_lines.append(tr_line)
+                                msg_region_raw_chars += len(joined)
 
     _flush_turn()
     flat_doc = "\n".join(t["full_text"] for t in turns)
@@ -1642,7 +1701,7 @@ def _extract_probe_scores(ans: Any, n_items: int) -> list[float] | None:
     return None
 
 
-def _compact_turns_dual_probe(
+def _rank_units_dual_probe(
     turns: list[dict[str, Any]],
     *,
     regions: list[dict[str, Any]] | None = None,
@@ -1650,25 +1709,18 @@ def _compact_turns_dual_probe(
     orig_sid: str,
     focus_query: str,
     touched_files: list[str],
-    eff_budget: float,
     effort: str,
     max_chars: int,
     req_timeout: float,
     deadline: float,
-) -> tuple[list[str], dict[str, Any]] | None:
+) -> dict[str, Any] | None:
     """
-    Region-Aware Global Dual-Probe Spotlight Compaction (matching & surpassing `omp` spotlight.ts):
-      1. Auto-selects granularity:
-         - **Region mode** (`2 <= len(regions) <= 60` and `<= 400k` chars): scores every individual
-           message / tool-exchange block directly with REAL text (up to 12k chars/region!) so a
-           critical stack trace or edit inside a noisy turn stays 100% verbatim while noisy tool
-           calls in the same turn are dropped.
-         - **Rich turn mode** (massive marathon sessions): scores 4k-char rich turn items.
-      2. Scores all units in ONE `effort="med"` `/v1/spotlight` call with two probes:
-         `focus` (weight 1.0) + `state` (weight 0.72), sharing 100% Prefix-KV cache across probes.
-      3. Applies `0.35` neighbor coherence floor + `0.18` recency blend + edit/summary preservation.
-      4. Allocates `max_chars` progressively across Tier A (100% verbatim), Tier B (folded via
-         `/v1/fold`), and Tier C (1-line chronological index note).
+    Region-Aware Global Dual-Probe Spotlight Ranking (matching `omp` `session/compaction/spotlight.ts`):
+      - Scores individual message & tool regions (`2 <= len(regions) <= 60`, `<= 400k` chars) or
+        rich 4k-char turns in ONE `effort="med"` `/v1/spotlight` call (`focus` 1.0 + `state` 0.72).
+      - Applies `0.35` neighbor coherence floor + `0.18` recency blend + `+0.08` edit boost.
+      - Returns internal shedding tiers (`verbatim` | `fold` | `omit`) used strictly to prune real
+        native JSONL messages in-place — zero synthetic summary walls or score headers!
     """
     use_regions = (
         regions is not None
@@ -1754,7 +1806,7 @@ def _compact_turns_dual_probe(
             sc = max(sc, 0.85)
         raw_scores.append(sc)
 
-    # Neighbor coherence floor (0.35) + recency blend (0.18) + edit boost (0.08)
+    # Neighbor coherence floor (0.35) + recency blend (0.18) + edit/error boosts
     final_scores: list[float] = []
     for i in range(n_units):
         nbr = 0.0
@@ -1765,9 +1817,10 @@ def _compact_turns_dual_probe(
         coh = max(raw_scores[i], 0.35 * nbr)
         rec = (i + 1) / float(n_units)
         edit_bonus = 0.08 if units[i]["has_edit"] else 0.0
-        final_scores.append(min(1.0, 0.82 * coh + 0.18 * rec + edit_bonus))
+        err_bonus = 0.10 if units[i].get("is_error") else 0.0
+        final_scores.append(min(1.0, 0.82 * coh + 0.18 * rec + edit_bonus + err_bonus))
 
-    # Progressive global budget allocation
+    # Progressive global budget allocation using TRUE native `raw_chars` (never fooled by capped digest!)
     overhead_reserve = min(max_chars // 4, n_units * 180)
     avail_chars = max(800, max_chars - overhead_reserve)
     verbatim_budget = int(avail_chars * 0.55)
@@ -1781,16 +1834,16 @@ def _compact_turns_dual_probe(
 
     for rank_pos, idx in enumerate(ranked_indices):
         sc = final_scores[idx]
-        u_len = len(units[idx]["full_text"])
+        u_len = max(len(units[idx]["full_text"]), int(units[idx].get("raw_chars") or 0))
+        is_protected = bool(units[idx]["is_prior_summary"] or units[idx]["has_edit"] or units[idx].get("is_error"))
         want_verbatim = units[idx]["is_prior_summary"] or sc >= 0.42 or rank_pos < 2
-        if want_verbatim:
-            take_len = min(u_len, per_unit_verb_cap)
-            if verbatim_used + take_len <= verbatim_budget or (verbatim_count == 0 and take_len <= avail_chars):
+        if want_verbatim and u_len <= per_unit_verb_cap:
+            if verbatim_used + u_len <= verbatim_budget or (verbatim_count == 0 and u_len <= avail_chars):
                 tiers[idx] = "verbatim"
-                verbatim_used += take_len
+                verbatim_used += u_len
                 verbatim_count += 1
                 continue
-        if (sc >= 0.22 or units[idx]["has_edit"] or units[idx]["is_prior_summary"] or rank_pos < 3) and len(fold_indices) < 16:
+        if (want_verbatim or is_protected or sc >= 0.22 or rank_pos < 3) and (len(fold_indices) < 24 or is_protected):
             tiers[idx] = "fold"
             fold_indices.append(idx)
         else:
@@ -1798,102 +1851,643 @@ def _compact_turns_dual_probe(
 
     rem_for_fold = max(0, avail_chars - verbatim_used)
     if rem_for_fold < 800:
+        kept_fold: list[int] = []
         for idx in fold_indices:
-            tiers[idx] = "omit"
-        fold_indices = []
+            if units[idx]["is_prior_summary"] or units[idx]["has_edit"] or units[idx].get("is_error"):
+                kept_fold.append(idx)
+            else:
+                tiers[idx] = "omit"
+        fold_indices = kept_fold
 
-    rendered: list[str] = [""] * n_units
-    for idx in range(n_units):
-        u = units[idx]
-        t_num = int(u.get("turn_num") or (idx + 1))
-        lbl = f"Turn {t_num}" + (f" · {u['kind']}" if granularity == "region" and u.get("kind") == "tool" else "")
-        if tiers[idx] == "verbatim":
-            txt = u["full_text"]
-            if len(txt) > per_unit_verb_cap:
-                if u["is_prior_summary"] and len(fold_indices) < 16:
-                    tiers[idx] = "fold"
-                    fold_indices.append(idx)
-                    verbatim_used = max(0, verbatim_used - per_unit_verb_cap)
-                    continue
-                cut = txt.rfind("\n", 0, per_unit_verb_cap)
-                txt = txt[: cut if cut > per_unit_verb_cap // 2 else per_unit_verb_cap] + "\n... [region trimmed to verbatim cap] ..."
-            rendered[idx] = f"#### {lbl} (verbatim · score {final_scores[idx]:.2f}): {u['title']}\n{txt}"
-        elif tiers[idx] == "omit":
-            rendered[idx] = f"[{lbl} · omitted tangent (score {final_scores[idx]:.2f}): {u['title']}]"
-
-    if fold_indices:
-        rem_for_fold = max(800, avail_chars - verbatim_used)
-        per_fold_cap = max(800, rem_for_fold // len(fold_indices))
-
-        def _fold_unit(idx: int) -> tuple[int, str]:
-            u = units[idx]
-            txt = u["full_text"]
-            if len(txt) <= min(1200, per_fold_cap):
-                return idx, txt
-            sub_chunks = _split_lines_into_chunks(txt, max_chunk_chars=32_000)
-            if len(sub_chunks) > 4:
-                sub_chunks = [sub_chunks[0], *sub_chunks[-3:]]
-            sub_cap = max(400, per_fold_cap // len(sub_chunks))
-            sub_out: list[str] = []
-            for s_idx, ch in enumerate(sub_chunks):
-                ckey = _fold_cache_key(
-                    ch,
-                    focus_query,
-                    eff_budget,
-                    effort,
-                    sub_cap,
-                    endpoint_url=str(cfg["url"]),
-                    api_key=str(cfg.get("api_key") or ""),
-                )
-                cached = _fold_cache_get(ckey)
-                if cached is not None:
-                    sub_out.append(cached[:sub_cap])
-                    continue
-                rem_t = deadline - time.monotonic()
-                if rem_t <= 2.0:
-                    sub_out.append(ch[:sub_cap])
-                    continue
-                try:
-                    res = call_sunbeam_fold(
-                        base_url=str(cfg["url"]),
-                        document=ch,
-                        query=focus_query,
-                        effort=effort,
-                        budget=eff_budget,
-                        session_id=f"compact-u-{orig_sid}-{idx}-{s_idx}",
-                        timeout_s=min(req_timeout, rem_t),
-                        api_key=str(cfg.get("api_key") or ""),
-                        prompt_cache=False,
-                    )
-                    fd = str(res.get("folded_document") or "").strip() if isinstance(res, dict) else ""
-                    if fd and res.get("abstention_tier") != "no_hits":
-                        out_snip = fd[:sub_cap]
-                    else:
-                        prev_txt, _ = render_low_conf_preview(ch.splitlines(), res if isinstance(res, dict) else {}, eff_budget)
-                        out_snip = prev_txt[:sub_cap]
-                    _fold_cache_put(ckey, out_snip)
-                    sub_out.append(out_snip)
-                except Exception:
-                    sub_out.append(ch[: min(sub_cap, 2000)])
-            return idx, "\n".join(sub_out)[:per_fold_cap]
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(2, len(fold_indices))) as pool:
-            futs = [pool.submit(_fold_unit, idx) for idx in fold_indices]
-            for fut in concurrent.futures.as_completed(futs):
-                idx, snip = fut.result()
-                u = units[idx]
-                t_num = int(u.get("turn_num") or (idx + 1))
-                lbl = f"Turn {t_num}" + (f" · {u['kind']}" if granularity == "region" and u.get("kind") == "tool" else "")
-                rendered[idx] = f"#### {lbl} (folded · score {final_scores[idx]:.2f}): {u['title']}\n{snip}"
-
-    stats = {
-        "ranking_mode": "dual_probe_spotlight",
+    fold_budget_total = max(800, avail_chars - verbatim_used)
+    per_fold_cap = max(800, fold_budget_total // max(1, len(fold_indices)))
+    return {
         "granularity": granularity,
-        "turns_verbatim": sum(1 for x in tiers if x == "verbatim"),
-        "turns_folded": sum(1 for x in tiers if x == "fold"),
-        "turns_omitted": sum(1 for x in tiers if x == "omit"),
+        "tiers": tiers,
+        "scores": final_scores,
+        "per_fold_cap": per_fold_cap,
+        "fold_budget_total": fold_budget_total,
+        "stats": {
+            "ranking_mode": "dual_probe_spotlight",
+            "granularity": granularity,
+            "turns_verbatim": sum(1 for x in tiers if x == "verbatim"),
+            "turns_folded": sum(1 for x in tiers if x == "fold"),
+            "turns_omitted": sum(1 for x in tiers if x == "omit"),
+        },
     }
-    return [r for r in rendered if r], stats
+
+
+def _fold_text_for_native_compact(
+    text: str,
+    *,
+    cfg: dict[str, Any],
+    orig_sid: str,
+    job_tag: str,
+    focus_query: str,
+    eff_budget: float,
+    effort: str,
+    cap_chars: int,
+    req_timeout: float,
+    deadline: float,
+    raise_on_error: bool = False,
+) -> tuple[str, int, int]:
+    """Folds a bulky message or tool_result block via Sunbeam `/v1/fold` (15-min cache) for native pruning."""
+    orig_n_lines = max(1, len(split_lines_lf(text)))
+    text = _cap_compact_blob_lines(text, max_line_chars=4000)
+    if len(text) <= min(550, cap_chars):
+        return text, orig_n_lines, orig_n_lines
+    sub_chunks = _split_lines_into_chunks(text, max_chunk_chars=24_000)
+    if len(sub_chunks) > 8:
+        sub_chunks = [sub_chunks[0], *sub_chunks[-7:]]
+    sub_cap = max(350, cap_chars // len(sub_chunks))
+    sub_out: list[str] = []
+    kept_tot = 0
+    for s_idx, ch in enumerate(sub_chunks):
+        ckey = _fold_cache_key(
+            ch,
+            focus_query,
+            eff_budget,
+            effort,
+            sub_cap,
+            endpoint_url=str(cfg["url"]),
+            api_key=str(cfg.get("api_key") or ""),
+        )
+        cached = _fold_cache_get(ckey)
+        if cached is not None:
+            snip = _trim_to_line_boundary(cached, sub_cap)
+            sub_out.append(snip)
+            kept_tot += max(1, len(split_lines_lf(snip)))
+            continue
+        rem_t = deadline - time.monotonic()
+        if rem_t <= 2.0:
+            if raise_on_error:
+                raise RuntimeError("Sunbeam compact timed out before folding transcript blocks.")
+            snip = _trim_to_line_boundary(ch, sub_cap)
+            sub_out.append(snip)
+            kept_tot += max(1, len(split_lines_lf(snip)))
+            continue
+        try:
+            res = call_sunbeam_fold(
+                base_url=str(cfg["url"]),
+                document=ch,
+                query=focus_query,
+                effort=effort,
+                budget=eff_budget,
+                session_id=f"compact-n-{orig_sid}-{job_tag}-{s_idx}",
+                timeout_s=min(req_timeout, rem_t),
+                api_key=str(cfg.get("api_key") or ""),
+                prompt_cache=False,
+            )
+        except Exception as exc:
+            if raise_on_error:
+                raise RuntimeError(request_error(exc)) from exc
+            snip = _trim_to_line_boundary(ch, min(sub_cap, 2000))
+            sub_out.append(snip)
+            kept_tot += max(1, len(split_lines_lf(snip)))
+            continue
+        if not isinstance(res, dict):
+            if raise_on_error:
+                raise RuntimeError("Sunbeam returned an invalid response during compact.")
+            snip = _trim_to_line_boundary(ch, min(sub_cap, 2000))
+            sub_out.append(snip)
+            kept_tot += max(1, len(split_lines_lf(snip)))
+            continue
+        fd = str(res.get("folded_document") or "").strip()
+        if fd and res.get("abstention_tier") != "no_hits":
+            out_snip = _trim_to_line_boundary(fd, sub_cap)
+        else:
+            prev_txt, _ = render_low_conf_preview(split_lines_lf(ch), res, eff_budget)
+            out_snip = _trim_to_line_boundary(prev_txt, sub_cap)
+        _fold_cache_put(ckey, out_snip)
+        sub_out.append(out_snip)
+        kept_tot += max(1, len(split_lines_lf(out_snip)))
+    joined_out = _trim_to_line_boundary("\n".join(sub_out), cap_chars)
+    return joined_out, min(kept_tot, orig_n_lines), orig_n_lines
+
+
+def _replace_row_text_block(row: dict[str, Any], blk_idx: int | None, new_text: str) -> None:
+    msg = row.get("message")
+    if not isinstance(msg, dict):
+        return
+    c = msg.get("content")
+    if blk_idx is None:
+        if isinstance(c, str):
+            msg["content"] = new_text
+        return
+    if not isinstance(c, list) or not (0 <= blk_idx < len(c)):
+        return
+    blk = c[blk_idx]
+    if not isinstance(blk, dict):
+        return
+    bt = blk.get("type")
+    if bt == "text":
+        blk["text"] = new_text
+    elif bt == "tool_result":
+        if isinstance(blk.get("content"), str):
+            blk["content"] = new_text
+        elif isinstance(blk.get("content"), list):
+            # Replace text segments while preserving any non-text (e.g. image) blocks cleanly
+            non_text = [sb for sb in blk["content"] if not (isinstance(sb, dict) and sb.get("type") == "text")]
+            if non_text:
+                blk["content"] = [{"type": "text", "text": new_text}, *non_text]
+            else:
+                blk["content"] = new_text
+
+
+def _get_row_text_block(row: dict[str, Any], blk_idx: int | None) -> str:
+    msg = row.get("message")
+    if not isinstance(msg, dict):
+        return ""
+    c = msg.get("content")
+    if blk_idx is None:
+        return c if isinstance(c, str) else ""
+    if not isinstance(c, list) or not (0 <= blk_idx < len(c)):
+        return ""
+    blk = c[blk_idx]
+    if not isinstance(blk, dict):
+        return ""
+    bt = blk.get("type")
+    if bt == "text":
+        return str(blk.get("text") or "")
+    if bt == "tool_result":
+        ok_t, segs = _extract_text_segments(blk.get("content"))
+        return "\n".join(s for _, s in segs) if ok_t else ""
+    return ""
+
+
+def _strip_pre_tail_thinking(row: dict[str, Any]) -> bool:
+    """
+    Strips `thinking` / `redacted_thinking` blocks from older pre-tail assistant messages
+    (matching `omp` `includeThinking` shedding). Returns False if the row became completely empty.
+    """
+    if row.get("type") != "assistant":
+        return True
+    msg = row.get("message")
+    if not isinstance(msg, dict):
+        return True
+    c = msg.get("content")
+    if isinstance(c, list):
+        kept = [b for b in c if not (isinstance(b, dict) and b.get("type") in ("thinking", "redacted_thinking"))]
+        if not kept:
+            return False
+        msg["content"] = kept
+    return True
+
+
+def _build_native_pruned_pre_tail(
+    rows: list[dict[str, Any]],
+    turns: list[dict[str, Any]],
+    regions: list[dict[str, Any]],
+    *,
+    tail_chain: list[int],
+    tool_uses: dict[str, tuple[str, dict[str, Any]]],
+    rank_res: dict[str, Any] | None,
+    cfg: dict[str, Any],
+    orig_sid: str,
+    focus_query: str,
+    eff_budget: float,
+    effort: str,
+    max_chars: int,
+    req_timeout: float,
+    deadline: float,
+) -> list[dict[str, Any]]:
+    """
+    True `omp`-style native Spotlight pruning:
+      - Keeps high-scoring turns/regions as completely untouched native `user`/`assistant`/`tool_use`/`tool_result`
+        JSONL rows (zero `[Sunbeam Verbatim Evidence]` walls, zero `score 0.xx` tags!).
+      - Atomically drops wholly-omitted turns so `tool_use` <-> `tool_result` pairing never breaks.
+      - Folds medium-scoring bulky tool outputs / prose blocks in-place via `/v1/fold`.
+      - Elides low-scoring bulky blocks inside partially-kept turns with a crisp 1-line `sunbeam_recall` pointer.
+      - Deterministically collapses superseded `Read`s (0 ms) and strips pre-tail `thinking` blocks.
+    """
+    if not turns:
+        return []
+
+    granularity = rank_res["granularity"] if rank_res else "chunk"
+    tiers: list[str] = rank_res["tiers"] if rank_res else []
+    per_fold_cap = int(rank_res["per_fold_cap"]) if rank_res else max(1200, max_chars // max(1, len(turns) * 2))
+
+    # 1. Decide which turns to keep vs drop atomically (never drop turns with edits or prior summaries!)
+    dropped_turn_nums: set[int] = set()
+    if granularity == "turn":
+        for t_idx, t in enumerate(turns):
+            if (
+                t_idx < len(tiers)
+                and tiers[t_idx] == "omit"
+                and not t.get("has_edit")
+                and not t.get("is_prior_summary")
+            ):
+                dropped_turn_nums.add(int(t["turn_num"]))
+    elif granularity == "region":
+        regs_by_turn: dict[int, list[int]] = {}
+        for r_i, reg in enumerate(regions):
+            regs_by_turn.setdefault(int(reg.get("turn_num") or 0), []).append(r_i)
+        for t in turns:
+            t_num = int(t["turn_num"])
+            r_idxs = regs_by_turn.get(t_num, [])
+            if (
+                r_idxs
+                and all(tiers[ri] == "omit" and not regions[ri].get("is_error") for ri in r_idxs)
+                and not t.get("has_edit")
+                and not t.get("is_prior_summary")
+            ):
+                dropped_turn_nums.add(t_num)
+
+    # 2. Deep-copy rows of kept turns into working map keyed by original row index
+    kept_row_order: list[int] = []
+    work_rows: dict[int, dict[str, Any]] = {}
+    kept_turn_nums: set[int] = set()
+    for t in turns:
+        t_num = int(t["turn_num"])
+        if t_num in dropped_turn_nums:
+            continue
+        kept_turn_nums.add(t_num)
+        for r_idx in t.get("row_indices", []):
+            if r_idx not in work_rows:
+                work_rows[r_idx] = json.loads(json.dumps(rows[r_idx]))
+                kept_row_order.append(r_idx)
+
+    # 3. Deterministic 0ms pass on kept rows: recompute superseded Reads strictly against surviving rows!
+    superseded_ids = _find_superseded_read_ids(rows, [*kept_row_order, *tail_chain])
+    superseded_coords: set[tuple[int, int]] = set()
+    for r_idx in kept_row_order:
+        row = work_rows[r_idx]
+        msg = row.get("message")
+        if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
+            continue
+        for b_idx, blk in enumerate(msg["content"]):
+            if not isinstance(blk, dict) or blk.get("type") != "tool_result" or blk.get("is_error"):
+                continue
+            tid = str(blk.get("tool_use_id") or "")
+            sup_reason = superseded_ids.get(tid, "")
+            if not sup_reason:
+                continue
+            raw_t = _get_row_text_block(row, b_idx)
+            if len(raw_t) < 200 or is_already_folded(raw_t):
+                continue
+            tu = tool_uses.get(tid)
+            tname = tu[0] if tu else "Read"
+            fp = strip_control(os.path.basename(str((tu[1] if tu else {}).get("file_path") or "")))[:120] or "file"
+            elided = f"[superseded Read({fp}) ({sup_reason}) — call sunbeam_recall(query) to recover]"
+            _replace_row_text_block(row, b_idx, elided)
+            _mirror_tool_use_result(row, raw_t, elided, tname)
+            superseded_coords.add((r_idx, b_idx))
+
+    # 4. Collect fold jobs & apply inline elisions for partially-kept turns
+    # Job tuple: (row_idx, blk_idx, raw_text, is_tool_result, tool_tag, tool_name, cap_chars, is_error)
+    fold_jobs: list[tuple[int, int | None, str, bool, str, str, int, bool]] = []
+    seen_job_coords: set[tuple[int, int | None]] = set()
+    fold_budget_total = int(rank_res.get("fold_budget_total") or max_chars) if rank_res else max_chars
+
+    def _add_fold_job(
+        r_idx: int,
+        b_idx: int | None,
+        raw_t: str,
+        *,
+        is_tr: bool,
+        tool_tag: str = "",
+        tool_name: str = "",
+        cap: int = 2000,
+        is_error: bool = False,
+    ) -> None:
+        if r_idx not in work_rows:
+            return
+        if is_tr and b_idx is not None and (r_idx, b_idx) in superseded_coords:
+            return
+        # Protect mutating file edit tool_results verbatim (just like shake_session!)
+        if is_tr and tool_name in _MUTATING_FILE_TOOLS:
+            return
+        if (r_idx, b_idx) in seen_job_coords or len(raw_t) < 600 or is_already_folded(raw_t):
+            return
+        seen_job_coords.add((r_idx, b_idx))
+        fold_jobs.append((r_idx, b_idx, raw_t, is_tr, tool_tag, tool_name, cap, is_error))
+
+    if granularity == "region":
+        for r_i, reg in enumerate(regions):
+            t_num = int(reg.get("turn_num") or 0)
+            if t_num not in kept_turn_nums:
+                continue
+            tier = tiers[r_i]
+            if tier == "verbatim":
+                continue
+            if reg.get("kind") == "tool":
+                r_idx = int(reg["row_idx"])
+                b_idx = int(reg["blk_idx"])
+                if r_idx not in work_rows or (r_idx, b_idx) in superseded_coords:
+                    continue
+                raw_t = _get_row_text_block(work_rows[r_idx], b_idx)
+                if is_already_folded(raw_t):
+                    continue
+                tag_s = str(reg.get("tool_tag") or reg.get("title") or "Tool")
+                tname_s = str(reg.get("tool_name") or "Tool")
+                if tname_s in _MUTATING_FILE_TOOLS:
+                    continue
+                is_err = bool(reg.get("is_error"))
+                # Never silently omit error tool_results; fold them so stack traces survive!
+                eff_tier = "fold" if (tier == "omit" and is_err) else tier
+                if eff_tier == "omit":
+                    elided = f"[omitted {tag_s} — call sunbeam_recall(query) to recover]"
+                    _replace_row_text_block(work_rows[r_idx], b_idx, elided)
+                    _mirror_tool_use_result(work_rows[r_idx], raw_t, elided, tname_s)
+                elif eff_tier == "fold":
+                    _add_fold_job(
+                        r_idx, b_idx, raw_t, is_tr=True, tool_tag=tag_s, tool_name=tname_s, cap=per_fold_cap, is_error=is_err
+                    )
+            else:
+                refs = reg.get("text_refs") or []
+                eff_tier = "fold" if (tier == "omit" and reg.get("is_prior_summary")) else tier
+                for r_idx, b_idx in refs:
+                    if r_idx not in work_rows:
+                        continue
+                    row_ref = work_rows[r_idx]
+                    raw_t = _get_row_text_block(row_ref, b_idx)
+                    if is_already_folded(raw_t):
+                        continue
+                    # Never wipe detailed human user prompts or prior compact summaries inside kept turns!
+                    if _is_human_prompt_row(row_ref) or row_ref.get("isCompactSummary"):
+                        if eff_tier == "fold" and len(raw_t) >= 2400:
+                            _add_fold_job(r_idx, b_idx, raw_t, is_tr=False, cap=per_fold_cap)
+                        continue
+                    if eff_tier == "omit":
+                        if len(raw_t) >= 400:
+                            _replace_row_text_block(
+                                row_ref,
+                                b_idx,
+                                "[omitted earlier message — call sunbeam_recall(query) to recover]",
+                            )
+                    elif eff_tier == "fold":
+                        _add_fold_job(r_idx, b_idx, raw_t, is_tr=False, cap=per_fold_cap)
+    else:
+        # Both `turn` mode (on tier=="fold" turns) and `/v1/fold`-only fallback (all kept turns)
+        target_turns: list[dict[str, Any]] = []
+        if granularity == "turn":
+            for t_idx, t in enumerate(turns):
+                if t_idx < len(tiers) and tiers[t_idx] == "fold":
+                    target_turns.append(t)
+        else:
+            target_turns = [t for t in turns if int(t["turn_num"]) in kept_turn_nums]
+
+        # Collect every bulky block (>=600 chars) inside target turns
+        for t in target_turns:
+            for r_idx in t.get("row_indices", []):
+                if r_idx not in work_rows:
+                    continue
+                row = work_rows[r_idx]
+                msg = row.get("message")
+                if not isinstance(msg, dict):
+                    continue
+                c = msg.get("content")
+                if isinstance(c, str) and len(c) >= 600:
+                    _add_fold_job(r_idx, None, c, is_tr=False, cap=per_fold_cap)
+                elif isinstance(c, list):
+                    for b_idx, blk in enumerate(c):
+                        if not isinstance(blk, dict):
+                            continue
+                        bt = blk.get("type")
+                        if bt == "text":
+                            raw_t = str(blk.get("text") or "")
+                            if len(raw_t) >= 600:
+                                _add_fold_job(r_idx, b_idx, raw_t, is_tr=False, cap=per_fold_cap)
+                        elif bt == "tool_result":
+                            if (r_idx, b_idx) in superseded_coords:
+                                continue
+                            raw_t = _get_row_text_block(row, b_idx)
+                            if len(raw_t) >= 600:
+                                tid = str(blk.get("tool_use_id") or "")
+                                tu = tool_uses.get(tid)
+                                tname_s = tu[0] if tu else "Tool"
+                                fp = strip_control(os.path.basename(str((tu[1] if tu else {}).get("file_path") or "")))[:60]
+                                tag_s = f"{tname_s}({fp})" if fp else tname_s
+                                _add_fold_job(
+                                    r_idx, b_idx, raw_t, is_tr=True, tool_tag=tag_s, tool_name=tname_s,
+                                    cap=per_fold_cap, is_error=bool(blk.get("is_error")),
+                                )
+
+    # Cap total fold jobs on marathon sessions (keep top 24 largest/error blocks, elide low-priority overflow)
+    # and rebalance per-job caps against `fold_budget_total` across ALL modes!
+    if len(fold_jobs) > 24:
+        fold_jobs.sort(key=lambda j: (not j[7], -len(j[2])))
+        overflow = fold_jobs[24:]
+        fold_jobs = fold_jobs[:24]
+        for r_idx, b_idx, raw_t, is_tr, tag_s, tname_s, _cap, _is_err in overflow:
+            if is_tr and b_idx is not None:
+                elided = f"[omitted {tag_s} — call sunbeam_recall(query) to recover]"
+                _replace_row_text_block(work_rows[r_idx], b_idx, elided)
+                _mirror_tool_use_result(work_rows[r_idx], raw_t, elided, tname_s)
+    if fold_jobs:
+        fair_cap = max(800, fold_budget_total // len(fold_jobs))
+        fold_jobs = [(*j[:6], min(j[6], fair_cap), j[7]) for j in fold_jobs]
+
+    # 5. Execute fold jobs in parallel (bounded concurrency=2, newest first)
+    if fold_jobs:
+        fold_succeeded = 0
+        first_fold_err = ""
+
+        def _run_job(j_idx: int) -> tuple[int, str, int, int, str]:
+            _r_idx, _b_idx, raw_t, _is_tr, _tag, _tname, cap, is_err = fold_jobs[j_idx]
+            job_budget = max(eff_budget, 0.35) if is_err else eff_budget
+            job_q = (
+                "Preserve exact error messages, stack traces, assertion failures, and line numbers.\n" + focus_query
+                if is_err
+                else focus_query
+            )
+            try:
+                folded, n_kept, n_lines = _fold_text_for_native_compact(
+                    raw_t,
+                    cfg=cfg,
+                    orig_sid=orig_sid,
+                    job_tag=str(j_idx),
+                    focus_query=job_q,
+                    eff_budget=job_budget,
+                    effort=effort,
+                    cap_chars=cap,
+                    req_timeout=req_timeout,
+                    deadline=deadline,
+                    raise_on_error=True,
+                )
+                return j_idx, folded, n_kept, n_lines, ""
+            except Exception as exc:
+                return j_idx, "", 0, 0, str(exc)
+
+        order = list(range(len(fold_jobs) - 1, -1, -1))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(2, len(fold_jobs))) as pool:
+            futs = [pool.submit(_run_job, ji) for ji in order]
+            for fut in concurrent.futures.as_completed(futs):
+                ji, folded, n_kept, n_lines, err_msg = fut.result()
+                if err_msg:
+                    if not first_fold_err:
+                        first_fold_err = err_msg
+                    continue
+                fold_succeeded += 1
+                r_idx, b_idx, raw_t, is_tr, tag_s, tname_s, _cap, _is_err = fold_jobs[ji]
+                if is_tr:
+                    omitted_n = max(0, n_lines - n_kept)
+                    if omitted_n > 0:
+                        out_txt = f"{folded}\n[... {omitted_n} lines omitted — call sunbeam_recall(query) to recover]"
+                    else:
+                        out_txt = f"{folded}\n[capped 1 long line(s)]"
+                    if len(out_txt) >= int(len(raw_t) * 0.95):
+                        continue
+                    _replace_row_text_block(work_rows[r_idx], b_idx, out_txt)
+                    _mirror_tool_use_result(work_rows[r_idx], raw_t, out_txt, tname_s)
+                else:
+                    if len(folded) >= int(len(raw_t) * 0.95):
+                        continue
+                    _replace_row_text_block(work_rows[r_idx], b_idx, folded)
+
+        # Only fail open when server was unreachable / 0 fold jobs succeeded (partial progress still commits!)
+        if rank_res is None and fold_succeeded == 0 and first_fold_err:
+            raise RuntimeError(first_fold_err)
+
+    # 6. Cap any surviving pathological single-line blobs (>4,000 chars/line) even on verbatim pre-tail rows,
+    #    strip pre-tail thinking blocks, and emit clean native row list
+    pruned_rows: list[dict[str, Any]] = []
+    for r_idx in kept_row_order:
+        row = work_rows[r_idx]
+        msg = row.get("message")
+        if isinstance(msg, dict):
+            c = msg.get("content")
+            if isinstance(c, str) and len(c) > 4000 and any(len(ln) > 4000 for ln in split_lines_lf(c)):
+                msg["content"] = _cap_compact_blob_lines(c, max_line_chars=4000)
+            elif isinstance(c, list):
+                for b_idx, blk in enumerate(c):
+                    if not isinstance(blk, dict):
+                        continue
+                    bt = blk.get("type")
+                    if bt in ("text", "tool_result"):
+                        raw_b = _get_row_text_block(row, b_idx)
+                        if len(raw_b) > 4000 and any(len(ln) > 4000 for ln in split_lines_lf(raw_b)):
+                            capped_b = _cap_compact_blob_lines(raw_b, max_line_chars=4000)
+                            if len(capped_b) < len(raw_b):
+                                _replace_row_text_block(row, b_idx, capped_b)
+                                if bt == "tool_result":
+                                    tid = str(blk.get("tool_use_id") or "")
+                                    tu = tool_uses.get(tid)
+                                    _mirror_tool_use_result(row, raw_b, capped_b, tu[0] if tu else "Tool")
+        if not _strip_pre_tail_thinking(row):
+            continue
+        pruned_rows.append(row)
+
+    return pruned_rows
+
+
+def _content_as_blocks(content: Any) -> list[dict[str, Any]]:
+    if isinstance(content, list):
+        return [b for b in content if isinstance(b, dict)]
+    if isinstance(content, str) and content:
+        return [{"type": "text", "text": content}]
+    return []
+
+
+def _sanitize_combined_native_chain(combined_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """
+    Enforces strict Anthropic Messages API invariants across the ENTIRE combined
+    `[*pruned_pre_rows, *tail_rows_raw]` sequence before writing the forked JSONL:
+      1. Drops any leading `assistant` conversation rows (even past leading `system`/`attachment` rows)
+         so the first API message role is always `user`.
+      2. Enforces exact 1:1 `tool_use.id <-> tool_result.tool_use_id` pairing across pre-tail AND tail
+         (stripping orphaned halves and any message row whose content becomes empty).
+      3. Coalesces consecutive same-role (`user -> user` or `assistant -> assistant`) conversation rows
+         so role alternation is strictly valid even after atomic turn drops or thinking-row removal.
+    """
+    rows_out = list(combined_rows)
+
+    # 1) First conversation message (`user` or `assistant`) MUST be `user`!
+    while True:
+        first_conv_i = next((i for i, r in enumerate(rows_out) if r.get("type") in ("user", "assistant")), None)
+        if first_conv_i is None or rows_out[first_conv_i].get("type") == "user":
+            break
+        rows_out.pop(first_conv_i)
+
+    # 2) Iteratively enforce 1:1 `tool_use` <-> `tool_result` pairing across the full combined chain
+    for _ in range(4):
+        tu_ids: set[str] = set()
+        tr_ids: set[str] = set()
+        for row in rows_out:
+            msg = row.get("message")
+            if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
+                continue
+            for blk in msg["content"]:
+                if not isinstance(blk, dict):
+                    continue
+                if blk.get("type") == "tool_use" and blk.get("id"):
+                    tu_ids.add(str(blk["id"]))
+                elif blk.get("type") == "tool_result" and blk.get("tool_use_id"):
+                    tr_ids.add(str(blk["tool_use_id"]))
+        if tu_ids == tr_ids:
+            break
+        valid_ids = tu_ids & tr_ids
+        cleaned: list[dict[str, Any]] = []
+        for row in rows_out:
+            msg = row.get("message")
+            if isinstance(msg, dict) and isinstance(msg.get("content"), list):
+                new_c = [
+                    blk
+                    for blk in msg["content"]
+                    if not (
+                        isinstance(blk, dict)
+                        and (
+                            (blk.get("type") == "tool_use" and str(blk.get("id") or "") not in valid_ids)
+                            or (blk.get("type") == "tool_result" and str(blk.get("tool_use_id") or "") not in valid_ids)
+                        )
+                    )
+                ]
+                if not new_c:
+                    continue
+                msg["content"] = new_c
+            cleaned.append(row)
+        rows_out = cleaned
+        # Re-check leading assistant after any row removals
+        while True:
+            first_conv_i = next((i for i, r in enumerate(rows_out) if r.get("type") in ("user", "assistant")), None)
+            if first_conv_i is None or rows_out[first_conv_i].get("type") == "user":
+                break
+            rows_out.pop(first_conv_i)
+
+    # 3) Coalesce adjacent same-role (`user`/`assistant`) conversation rows cleanly
+    merged: list[dict[str, Any]] = []
+    last_conv_idx: int | None = None
+    uuid_alias: dict[str, str] = {}
+    for row in rows_out:
+        rtype = row.get("type")
+        if rtype in ("user", "assistant") and last_conv_idx is not None and merged[last_conv_idx].get("type") == rtype:
+            prev_row = merged[last_conv_idx]
+            prev_msg = prev_row.get("message")
+            cur_msg = row.get("message")
+            if isinstance(prev_msg, dict) and isinstance(cur_msg, dict):
+                prev_blks = _content_as_blocks(prev_msg.get("content"))
+                cur_blks = _content_as_blocks(cur_msg.get("content"))
+                if rtype == "user":
+                    # Anthropic requires `tool_result` blocks before `text` blocks in a `user` message!
+                    tr_blks = [b for b in (*prev_blks, *cur_blks) if b.get("type") == "tool_result"]
+                    other_blks = [b for b in (*prev_blks, *cur_blks) if b.get("type") != "tool_result"]
+                    prev_msg["content"] = tr_blks + other_blks
+                else:
+                    prev_msg["content"] = prev_blks + cur_blks
+                if not row.get("isCompactSummary"):
+                    prev_row.pop("isCompactSummary", None)
+                    prev_row.pop("isVisibleInTranscriptOnly", None)
+                if not row.get("isMeta"):
+                    prev_row.pop("isMeta", None)
+                old_u = str(row.get("uuid") or "")
+                kept_u = str(prev_row.get("uuid") or "")
+                if old_u and kept_u:
+                    uuid_alias[old_u] = kept_u
+                if isinstance(row.get("sourceToolAssistantUUID"), str) and not prev_row.get("sourceToolAssistantUUID"):
+                    prev_row["sourceToolAssistantUUID"] = row["sourceToolAssistantUUID"]
+                continue
+        merged.append(row)
+        if rtype in ("user", "assistant"):
+            last_conv_idx = len(merged) - 1
+
+    # Remap any `sourceToolAssistantUUID` that pointed at a coalesced assistant UUID
+    if uuid_alias:
+        for row in merged:
+            stau = row.get("sourceToolAssistantUUID")
+            if isinstance(stau, str) and stau in uuid_alias:
+                row["sourceToolAssistantUUID"] = uuid_alias[stau]
+
+    return merged
 
 
 def compact_session(
@@ -1906,12 +2500,16 @@ def compact_session(
     timeout_total_s: float = 120.0,
 ) -> dict[str, Any]:
     """
-    Mode B Instant Sunbeam Compact (~3–15s vs 2–7 min LLM `/compact`):
+    Mode B Instant Sunbeam Compact (True `omp`-style native Spotlight message pruning):
       - Always creates a brand-new forked session `<new_uuid>.jsonl` (original untouched!).
-      - Runs Sunbeam `/v1/fold` across the pre-tail transcript (20k-char line-boundary chunks so
-        attention stays fast and never triggers proxy timeouts), writes a native
-        `system:compact_boundary` + `user:isCompactSummary` anchor, and chains clean fresh-UUID
-        copies of the preserved recent turns!
+      - Ranks pre-tail regions/turns with Dual-Probe Spotlight (`focus` + `state`), then prunes
+        the REAL native `user`/`assistant`/`tool_use`/`tool_result` JSONL rows in-place:
+          * High-scoring turns & tool outputs stay 100% untouched verbatim in native message form.
+          * Medium-scoring bulky blocks are folded in-place via `/v1/fold`.
+          * Low-scoring tangents are atomically dropped or elided with a 1-line `sunbeam_recall` note.
+          * Zero synthetic `[Sunbeam Verbatim Evidence]` walls or debug score headers!
+      - Anchors a native `system:compact_boundary` (accurate `postTokens`) and chains clean
+        fresh-UUID copies of the kept pruned history + verbatim preserved recent turns.
     """
     path = _validate_transcript_path(transcript_path)
     orig_sid = path.stem
@@ -1945,12 +2543,25 @@ def compact_session(
     turns, regions, doc_text, latest_goal, touched_files, tail_chain, actual_keep, superseded_reads = _extract_pre_tail_turns(
         rows, active_chain, eff_keep, summary_cap=max(max_chars, 64_000)
     )
+    tool_uses: dict[str, tuple[str, dict[str, Any]]] = {}
+    for r_idx in active_chain:
+        r = rows[r_idx]
+        if r.get("type") == "assistant" and isinstance(r.get("message"), dict):
+            c = r["message"].get("content")
+            if isinstance(c, list):
+                for blk in c:
+                    if isinstance(blk, dict) and blk.get("type") == "tool_use" and blk.get("id"):
+                        tool_uses[str(blk["id"])] = (
+                            str(blk.get("name") or ""),
+                            blk.get("input") if isinstance(blk.get("input"), dict) else {},
+                        )
+
     focus_query = redact_secret_text(
         f"Preserve all critical code edits, file paths, errors, architectural decisions, "
         f"and verbatim evidence needed to continue:\n{(query.strip() or latest_goal)[:1000]}"
     )
 
-    folded_chunks: list[str] = []
+    rank_res: dict[str, Any] | None = None
     rank_stats: dict[str, Any] = {
         "ranking_mode": "chunk_fold",
         "granularity": "chunk",
@@ -1959,112 +2570,37 @@ def compact_session(
         "turns_omitted": 0,
     }
     if len(turns) >= 2 or len(regions) >= 2:
-        dual_res = _compact_turns_dual_probe(
+        rank_res = _rank_units_dual_probe(
             turns,
             regions=regions,
             cfg=cfg,
             orig_sid=orig_sid,
             focus_query=focus_query,
             touched_files=touched_files,
-            eff_budget=eff_budget,
             effort=effort,
             max_chars=max_chars,
             req_timeout=req_timeout,
             deadline=deadline,
         )
-        if dual_res is not None:
-            folded_chunks, rank_stats = dual_res
+        if rank_res is not None:
+            rank_stats = rank_res["stats"]
 
-    if not folded_chunks and doc_text.strip():
-        # 20k-char chunks (~5-6k tok) avoid O(N^2) prefill slowdowns and proxy gateway timeouts;
-        # scan up to 16 chunks (320k chars) so middle-of-session evidence is preserved on 1M runs.
-        chunks = _split_lines_into_chunks(doc_text, max_chunk_chars=20_000)
-        if len(chunks) > 16:
-            chunks = [chunks[0], *chunks[-15:]]
-        chunk_floor = min(4000, max(500, max_chars // max(1, len(chunks))))
-        per_chunk_cap = max(chunk_floor, (max_chars - 200 * len(chunks)) // max(1, len(chunks)))
-        folded_by_idx: list[str | None] = [None] * len(chunks)
-
-        def _fold_compact_chunk(idx: int) -> tuple[int, str]:
-            ch = chunks[idx]
-            ckey = _fold_cache_key(
-                ch,
-                focus_query,
-                eff_budget,
-                effort,
-                per_chunk_cap,
-                endpoint_url=str(cfg["url"]),
-                api_key=str(cfg.get("api_key") or ""),
-            )
-            cached = _fold_cache_get(ckey)
-            if cached is not None:
-                return idx, cached[:per_chunk_cap]
-            rem = deadline - time.monotonic()
-            if rem <= 2.0:
-                raise RuntimeError("Sunbeam compact timed out before folding all transcript chunks.")
-            try:
-                res = call_sunbeam_fold(
-                    base_url=str(cfg["url"]),
-                    document=ch,
-                    query=focus_query,
-                    effort=effort,
-                    budget=eff_budget,
-                    session_id=f"compact-{orig_sid}-{idx}",
-                    timeout_s=min(req_timeout, rem),
-                    api_key=str(cfg.get("api_key") or ""),
-                    prompt_cache=False,
-                )
-            except Exception as exc:
-                raise RuntimeError(request_error(exc)) from exc
-            if not isinstance(res, dict):
-                raise RuntimeError("Sunbeam returned an invalid response during compact.")
-            fd = str(res.get("folded_document") or "").strip()
-            if fd and res.get("abstention_tier") != "no_hits":
-                out_snip = fd[:per_chunk_cap]
-            else:
-                prev_txt, _ = render_low_conf_preview(ch.splitlines(), res, eff_budget)
-                out_snip = prev_txt[:per_chunk_cap]
-            _fold_cache_put(ckey, out_snip)
-            return idx, out_snip
-
-        # Fold newest chunks first with bounded concurrency=2 (overlaps RTT without queue blowup)
-        workers = min(2, len(chunks))
-        order = list(range(len(chunks) - 1, -1, -1))
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = [pool.submit(_fold_compact_chunk, idx) for idx in order]
-            for fut in concurrent.futures.as_completed(futs):
-                idx, snippet = fut.result()
-                folded_by_idx[idx] = snippet
-        folded_chunks = [c for c in folded_by_idx if c]
-
-    summary_parts = [
-        "This session was compacted with Sunbeam (verbatim attention-selected evidence).",
-        f"Original full session preserved intact at session ID: {orig_sid}",
-    ]
-    if latest_goal:
-        summary_parts.append(f"\n### Active Goal\n{latest_goal[:1200]}")
-    if touched_files:
-        summary_parts.append(
-            "\n### Modified / Created Files\n" + "\n".join(f"- `{fp}`" for fp in touched_files[:40])
-        )
-    if folded_chunks:
-        evidence = "\n\n---\n\n".join(folded_chunks)
-        if len(evidence) > max_chars:
-            # Trim on line boundaries while keeping newest tail evidence (and Turn 1 prior summary if present)
-            keep_n = max(200, max_chars - 50)
-            tail_slice = evidence[-keep_n:]
-            nl = tail_slice.find("\n")
-            if 0 < nl < keep_n // 3:
-                tail_slice = tail_slice[nl + 1 :]
-            evidence = "... [earlier evidence truncated] ...\n" + tail_slice
-        summary_parts.append(
-            f"\n### [Sunbeam Verbatim Evidence]\n{evidence}\n[/Sunbeam Verbatim Evidence]"
-        )
-    summary_parts.append(
-        "\n> *Lossless Memory:* All verbatim pre-compaction turns and folded tool outputs are archived — "
-        "call `sunbeam_recall(query)` anytime to recover exact dropped lines."
+    pruned_pre_rows = _build_native_pruned_pre_tail(
+        rows,
+        turns,
+        regions,
+        tail_chain=tail_chain,
+        tool_uses=tool_uses,
+        rank_res=rank_res,
+        cfg=cfg,
+        orig_sid=orig_sid,
+        focus_query=focus_query,
+        eff_budget=eff_budget,
+        effort=effort,
+        max_chars=max_chars,
+        req_timeout=req_timeout,
+        deadline=deadline,
     )
-    summary_text = "\n".join(summary_parts)
 
     # Gather non-sidechain metadata from source session; anchor logicalParentUuid to active leaf
     meta: dict[str, Any] = {}
@@ -2081,7 +2617,6 @@ def compact_session(
 
     new_sid = str(uuid.uuid4())
     boundary_uuid = str(uuid.uuid4())
-    summary_uuid = str(uuid.uuid4())
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
     out_rows: list[dict[str, Any]] = []
@@ -2121,8 +2656,20 @@ def compact_session(
         "version": meta.get("version", "2.1.356"),
     }
 
-    tail_chars = sum(_estimate_row_message_chars(rows[r_idx]) for r_idx in tail_chain)
-    post_tokens = max(200, (len(summary_text) + tail_chars) // 4)
+    tail_rows_raw: list[dict[str, Any]] = []
+    for r_idx in tail_chain:
+        r = rows[r_idx]
+        rtype = r.get("type")
+        if r.get("isSidechain"):
+            continue
+        if rtype not in ("user", "assistant", "attachment", "system"):
+            continue
+        if rtype == "system" and r.get("subtype") == "compact_boundary":
+            continue
+        tail_rows_raw.append(json.loads(json.dumps(r)))
+
+    combined_native_rows = _sanitize_combined_native_chain([*pruned_pre_rows, *tail_rows_raw])
+    post_tokens = max(200, sum(_estimate_row_message_chars(r) for r in combined_native_rows) // 4)
     elapsed_ms = int(round((time.monotonic() - t_start) * 1000.0))
 
     boundary = {
@@ -2145,35 +2692,12 @@ def compact_session(
             "preCompactOrganizationsCoverStart": False,
         },
     }
-    summary_row = {
-        **base_meta,
-        "type": "user",
-        "uuid": summary_uuid,
-        "parentUuid": boundary_uuid,
-        "session_id": new_sid,
-        "isCompactSummary": True,
-        "isVisibleInTranscriptOnly": True,
-        "rowSource": "local",
-        "promptId": str(uuid.uuid4()),
-        "turnPosition": {"promptIndex": 0, "turnIndex": 0},
-        "message": {"role": "user", "content": summary_text},
-    }
     out_rows.append(boundary)
-    out_rows.append(summary_row)
 
-    # Chain fresh-UUID copies of preserved recent turns (including attachments & non-boundary system rows)
-    prev_uuid = summary_uuid
+    # Chain fresh-UUID native rows: pruned pre-tail turns followed seamlessly by untouched recent turns!
+    prev_uuid = boundary_uuid
     uuid_remap: dict[str, str] = {}
-    for r_idx in tail_chain:
-        r = rows[r_idx]
-        rtype = r.get("type")
-        if r.get("isSidechain"):
-            continue
-        if rtype not in ("user", "assistant", "attachment", "system"):
-            continue
-        if rtype == "system" and r.get("subtype") == "compact_boundary":
-            continue
-        rc = json.loads(json.dumps(r))
+    for rc in combined_native_rows:
         old_u = str(rc.get("uuid") or "")
         new_u = str(uuid.uuid4())
         if old_u:

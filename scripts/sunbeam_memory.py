@@ -404,7 +404,7 @@ def _splice_body_line_aligned(body: str, max_chars: int, digest: str) -> tuple[s
     t_start = max(len(head), len(body) - tail_lim)
     t_nl = body.find("\n", t_start)
     tail = body[t_nl + 1 :] if 0 <= t_nl < len(body) - 100 else body[t_start:]
-    return f"{head}\n... [middle omitted in pack · blob {digest}] ...\n{tail}", True
+    return f"{head}\n... [middle omitted] ...\n{tail}", True
 
 
 def load_memory_pack(

@@ -734,11 +734,11 @@ def _handle_focus_file(args: dict[str, Any], cfg: dict[str, Any]) -> tuple[str, 
     n_lines = len(lines)
     if n_lines == 0:
         if start_arg is not None or end_arg is not None:
-            return f"[Sunbeam · {path_s} · 0 lines in requested range]", False
-        return f"[Sunbeam · {path_s} · 0 lines (empty file)]", False
+            return f"{path_s}: 0 lines in requested range", False
+        return f"{path_s}: empty file", False
     if n_lines <= 60:
         body = "\n".join(f"{start_ln + i}\u2192{ln}" for i, ln in enumerate(lines))
-        return f"[Sunbeam · {path_s} · {n_lines}/{n_lines} lines (small file, returned verbatim)]\n{body}", False
+        return f"{path_s} ({n_lines} lines):\n{body}", False
 
     timeout_s = max(2.0, float(cfg["timeout_ms"]) / 1000.0)
     doc = "\n".join(lines)
@@ -782,13 +782,7 @@ def _handle_focus_file(args: dict[str, Any], cfg: dict[str, Any]) -> tuple[str, 
 
     comp_pct = max(0.0, round(100.0 * (1.0 - (min(n_kept, n_lines) / max(n_lines, 1))), 1))
     cached = int(res.get("cached_tokens") or 0)
-    cache_tag = f" · KV-hit {cached} tok" if cached > 0 else ""
-    tier_tag = f" · {tier}" if tier != "hit" else ""
-    banner = (
-        f"[Sunbeam · {path_s} · {n_kept}/{n_lines} lines (-{comp_pct:.1f}%)"
-        f"{tier_tag}{cache_tag} · {effort} · {lat_ms:.0f}ms · Read(offset,limit) to zoom]"
-    )
-    out = f"{banner}\n{body}"
+    out = f"{path_s}:\n{body}\n[showing {n_kept}/{n_lines} lines — Read(offset, limit) for other ranges]"
     est_saved = max(0, (len(doc) - len(out)) // 4)
     record_stat(
         {
@@ -831,7 +825,7 @@ def _handle_ask_many(args: dict[str, Any], cfg: dict[str, Any]) -> tuple[str, bo
 
     n_lines = len(lines)
     if n_lines == 0:
-        return f"[Sunbeam · {path_s} · 0 lines (empty file)]", False
+        return f"{path_s}: empty file", False
 
     timeout_s = max(4.0, float(cfg["timeout_ms"]) / 1000.0)
     q_map = {f"q{i + 1}": {"probe": f"File: {p.name}\n{q}"} for i, q in enumerate(questions_list)}
@@ -855,19 +849,15 @@ def _handle_ask_many(args: dict[str, Any], cfg: dict[str, Any]) -> tuple[str, bo
     usage = res.get("usage") if isinstance(res.get("usage"), dict) else {}
     tok_in = int(usage.get("input_tokens") or 0)
     tok_cached = int(usage.get("cached_tokens") or 0)
-    cache_pct = (100.0 * tok_cached / tok_in) if tok_in > 0 else 0.0
 
-    sections = [
-        f"[Sunbeam Spotlight · {path_s} ({n_lines} lines) · {len(questions_list)} questions · "
-        f"{effort} · Prefix-KV cached {tok_cached}/{tok_in} tok ({cache_pct:.0f}%)]"
-    ]
+    sections = [f"{path_s} ({n_lines} lines, {len(questions_list)} questions):"]
     total_kept = 0
     total_lat = 0.0
     for i, q in enumerate(questions_list):
         qid = f"q{i + 1}"
         ans = answers.get(qid) if isinstance(answers.get(qid), dict) else None
         if not ans:
-            sections.append(f"\n### Q{i + 1}: {q}\n[No spotlight answer returned by server]")
+            sections.append(f"\n### Q{i + 1}: {q}\n[no answer returned]")
             continue
         tier = str(ans.get("abstention_tier") or ("no_hits" if ans.get("no_hits") is True else "hit"))
         lat = float(ans.get("latency_ms") or 0.0)
@@ -875,10 +865,10 @@ def _handle_ask_many(args: dict[str, Any], cfg: dict[str, Any]) -> tuple[str, bo
         scores = ans.get("fused_scores") or ans.get("scores") or []
         ev_probs = ans.get("evidence_probs")
         if tier == "no_hits" or ans.get("no_hits") is True:
-            sections.append(f"\n### Q{i + 1}: {q}\n[0 relevant lines · no_hits · {lat:.0f}ms]")
+            sections.append(f"\n### Q{i + 1}: {q}\n[0 matching lines]")
             continue
         if not isinstance(scores, list) or not scores:
-            sections.append(f"\n### Q{i + 1}: {q}\n[Server omitted per-line scores; use sunbeam_focus_file instead]")
+            sections.append(f"\n### Q{i + 1}: {q}\n[per-line scores unavailable; use sunbeam_focus_file instead]")
             continue
         snippet, kept = select_hunk_lines_from_scores(
             lines,
@@ -890,7 +880,7 @@ def _handle_ask_many(args: dict[str, Any], cfg: dict[str, Any]) -> tuple[str, bo
             start_line=start_ln,
         )
         total_kept += kept
-        sections.append(f"\n### Q{i + 1}: {q} ({kept}/{n_lines} lines · {tier} · {lat:.0f}ms)\n{snippet}")
+        sections.append(f"\n### Q{i + 1}: {q} ({kept}/{n_lines} lines)\n{snippet}")
 
     out = "\n".join(sections)
     raw_equiv_chars = len("\n".join(lines)) * len(questions_list)
@@ -1819,19 +1809,15 @@ def _handle_find(args: dict[str, Any], cfg: dict[str, Any], *, tool_label: str =
     top = above_tau[:top_k]
     wall_ms = (time.monotonic() - t0) * 1000.0
     to_note = f" · {timed_out_n} skipped at deadline" if timed_out_n else ""
-    kv_note = f" · KV {tot_tc / 1000.0:.1f}K" if tot_tc >= 1000 else (f" · KV {tot_tc}" if tot_tc > 0 else "")
-    tok_note = f" · {tot_tin / 1000.0:.1f}K tok" if tot_tin >= 1000 else (f" · {tot_tin} tok" if tot_tin > 0 else "")
-    pass_note = f"{n_passes} cross-file pass" if n_passes == 1 else f"{n_passes} cross-file passes"
     q_preview = query.replace("\n", " ").strip()
     if len(q_preview) > 84:
         q_preview = q_preview[:81] + "..."
 
-    # OMP-style heat-bar summary header + tree!
+    # OMP-style heat-bar summary header + tree (zero effort/KV/ms telemetry pollution!)
     hit_lbl = "1 hit" if len(top) == 1 else f"{len(top)} hits"
     out_lines = [
-        f"🔍 Sunbeam Find: \"{q_preview}\" · {hit_lbl} · {len(loaded_entries)} files read · "
-        f"{n_ranked:,} ranked ({s1_mode} · {pass_note}{to_note}) · τ {threshold:.2f}{tok_note}{kv_note} · "
-        f"{effort} · {wall_ms / 1000.0:.1f}s"
+        f"🔍 Find: \"{q_preview}\" · {hit_lbl} · {len(loaded_entries)} files read · "
+        f"{n_ranked:,} ranked{to_note} · τ {threshold:.2f}"
     ]
     if not top:
         best_peak = ranked[0][1] if ranked else 0.0
@@ -1877,10 +1863,10 @@ def _handle_find(args: dict[str, Any], cfg: dict[str, Any], *, tool_label: str =
         pin_tag = " · pinned" if is_pin else ""
         cap_tag = f" · first {MAX_FIND_FILE_LINES} lines scanned" if was_capped else ""
         range_tags = ", ".join(f"L{s}–L{e}" for s, e, _, _ in spans) or "no hits"
-        out_lines.append(f"\n{rank_i}. `{rel}` [{range_tags} · peak={peak:.2f}{pin_tag}{cap_tag}]")
-        for s_ln, e_ln, sp_peak, sp_lines in spans:
+        out_lines.append(f"\n{rank_i}. `{rel}` [{range_tags}{pin_tag}{cap_tag}]")
+        for s_ln, e_ln, _sp_peak, sp_lines in spans:
             if len(spans) > 1:
-                out_lines.append(f"   --- L{s_ln}–L{e_ln} (peak={sp_peak:.2f}) ---")
+                out_lines.append(f"   --- L{s_ln}–L{e_ln} ---")
             for lno, txt in sp_lines:
                 kept_total += 1
                 out_lines.append(f"   {lno}\u2192{txt[:180]}")
@@ -2128,20 +2114,18 @@ def _handle_diff(args: dict[str, Any], cfg: dict[str, Any]) -> tuple[str, bool]:
 
     ranked.sort(key=lambda x: (not x[0], -x[1], x[3]))
     wall_ms = (time.monotonic() - t0) * 1000.0
-    kv_note = f" · KV {tot_tc:,} tok" if tot_tc > 0 else ""
-    omit_note = f" · {len(omitted_files)} large file(s) omitted from context pack" if omitted_files else ""
+    omit_note = f", {len(omitted_files)} large file(s) omitted" if omitted_files else ""
     out_lines = [
-        f"[Sunbeam Diff · {ref_s or 'HEAD'} · {len(changed_rels)} changed file(s) · {len(pack_entries)} packed in {n_passes} pass(es){omit_note} "
-        f"· {effort} · {wall_ms:.0f}ms{kv_note}]"
+        f"Diff ({ref_s or 'HEAD'}, {len(changed_rels)} changed file(s){omit_note}):"
     ]
     kept_total = 0
     for rank_i, (is_pin, peak, _s1, rel, spans, was_capped) in enumerate(ranked[:8], 1):
-        tag = " · diff" if is_pin else " · context file"
+        tag = " · diff" if is_pin else " · context"
         range_tags = ", ".join(f"L{s}–L{e}" for s, e, _, _ in spans) or "no hits"
-        out_lines.append(f"\n{rank_i}. `{rel}` [{range_tags} · peak={peak:.2f}{tag}]")
-        for s_ln, e_ln, sp_peak, sp_lines in spans:
+        out_lines.append(f"\n{rank_i}. `{rel}` [{range_tags}{tag}]")
+        for s_ln, e_ln, _sp_peak, sp_lines in spans:
             if len(spans) > 1:
-                out_lines.append(f"   --- L{s_ln}–L{e_ln} (peak={sp_peak:.2f}) ---")
+                out_lines.append(f"   --- L{s_ln}–L{e_ln} ---")
             for lno, txt in sp_lines:
                 kept_total += 1
                 out_lines.append(f"   {lno}\u2192{txt[:180]}")
@@ -2213,15 +2197,10 @@ def _handle_recall(args: dict[str, Any], cfg: dict[str, Any]) -> tuple[str, bool
     tin = int(res.get("tokens_in") or 0)
     tier = str(res.get("abstention_tier") or "hit")
     srv_n_kept = max(0, int(res.get("n_kept") or 0))
-    kv_note = f" · KV {tc:,} tok" if tc > 0 else ""
 
     # Short-circuit misses cleanly so we NEVER flood context with 18% irrelevant memory dumps!
     if tier == "no_hits" or srv_n_kept == 0:
-        out = (
-            f"[Sunbeam Recall · {scope} · 0/{len(sections)} archived artifacts matched "
-            f"({total_avail} total) · 0/{len(pack_lines)} lines · {effort} · {lat_ms:.0f}ms{kv_note}]\n"
-            f"No matching lines found in archived memory for: {clean_q[:200]}"
-        )
+        out = f"No matching lines in archived {scope} memory ({len(sections)} artifacts searched) for: {clean_q[:200]}"
         return out, False
 
     # Use hunk_radius=0 globally so hits NEVER bleed across `=== MEMORY ... ===` boundaries;
@@ -2286,12 +2265,9 @@ def _handle_recall(args: dict[str, Any], cfg: dict[str, Any]) -> tuple[str, bool
             kept_total = len(_split_lines_lf(folded_doc))
             matched_sections = len(sections)
 
-    header = (
-        f"[Sunbeam Recall · {scope} · {matched_sections}/{len(sections)} archived artifacts matched "
-        f"({total_avail} total) · {kept_total}/{len(pack_lines)} lines · {effort} · {lat_ms:.0f}ms{kv_note}]"
-    )
+    header = f"Archived {scope} memory ({matched_sections}/{len(sections)} artifacts, {kept_total} lines):"
     if not out_parts:
-        out = f"{header}\nNo matching lines found in archived memory for: {clean_q[:200]}"
+        out = f"No matching lines in archived {scope} memory ({len(sections)} artifacts searched) for: {clean_q[:200]}"
     else:
         out = header + "\n" + "\n".join(out_parts)
 
@@ -2379,7 +2355,7 @@ def _handle_focus_log(args: dict[str, Any], cfg: dict[str, Any]) -> tuple[str, b
 
     n_lines = len(lines)
     if n_lines == 0:
-        return f"[Sunbeam Log · {label} · empty]", False
+        return f"{label}: empty", False
 
     doc = "\n".join(lines)
     timeout_s = max(3.0, float(cfg["timeout_ms"]) / 1000.0)
@@ -2420,12 +2396,8 @@ def _handle_focus_log(args: dict[str, Any], cfg: dict[str, Any]) -> tuple[str, b
                 body = _rebase_folded_document(str(res.get("folded_document") or ""), start_ln)
 
     comp_pct = max(0.0, round(100.0 * (1.0 - (min(n_kept, n_lines) / max(n_lines, 1))), 1))
-    tier_tag = f" · {tier}" if tier != "hit" else ""
-    rel_tag = " · tail-relative line numbers" if tail_relative else ""
-    out = (
-        f"[Sunbeam Log · {label} · {n_kept}/{n_lines} lines (-{comp_pct:.1f}%)"
-        f"{tier_tag}{rel_tag} · {effort} · {lat_ms:.0f}ms]\n{body}"
-    )
+    rel_tag = ", tail-relative line numbers" if tail_relative else ""
+    out = f"{label}:\n{body}\n[showing {n_kept}/{n_lines} lines{rel_tag}]"
     record_stat(
         {
             "ts": round(time.time(), 1),

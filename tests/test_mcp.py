@@ -254,7 +254,8 @@ class TestSunbeamMcpServer(unittest.TestCase):
         self.assertFalse(r_focus["isError"])
         txt = r_focus["content"][0]["text"]
         self.assertIn("43→def verify_auth_token", txt)
-        self.assertIn("KV-hit 1100 tok", txt)
+        self.assertIn("[showing 16/140 lines — Read(offset, limit) for other ranges]", txt)
+        self.assertNotIn("[Sunbeam ·", txt)
 
         # Small file returns verbatim without calling server
         r_small = self.client.call(
@@ -262,7 +263,8 @@ class TestSunbeamMcpServer(unittest.TestCase):
             {"name": "sunbeam_focus_file", "arguments": {"path": "small.py", "query": "x"}},
         )["result"]
         self.assertFalse(r_small["isError"])
-        self.assertIn("small file, returned verbatim", r_small["content"][0]["text"])
+        self.assertIn("small.py (2 lines):", r_small["content"][0]["text"])
+        self.assertNotIn("[Sunbeam ·", r_small["content"][0]["text"])
 
         # Binary file returns clean error
         r_bin = self.client.call(
@@ -279,8 +281,8 @@ class TestSunbeamMcpServer(unittest.TestCase):
             {"name": "sunbeam_focus_file", "arguments": {"path": "auth.py", "query": "unrelated"}},
         )["result"]
         self.assertFalse(r_prev["isError"])
-        self.assertIn("preview", r_prev["content"][0]["text"])
         self.assertIn("43→def verify_auth_token", r_prev["content"][0]["text"])
+        self.assertNotIn("[Sunbeam ·", r_prev["content"][0]["text"])
         _MockMcpSunbeamHandler.mode = "hit"
 
         # 2. sunbeam_ask_many batches 3 questions into one /v1/spotlight call
@@ -296,9 +298,10 @@ class TestSunbeamMcpServer(unittest.TestCase):
         )["result"]
         self.assertFalse(r_many["isError"])
         mtxt = r_many["content"][0]["text"]
-        self.assertIn("Prefix-KV cached 1800/2200 tok", mtxt)
+        self.assertIn("auth.py (140 lines, 3 questions):", mtxt)
+        self.assertNotIn("[Sunbeam", mtxt)
         self.assertIn("### Q1:", mtxt)
-        self.assertIn("### Q3: Where is SQL?\n[0 relevant lines · no_hits", mtxt)
+        self.assertIn("### Q3: Where is SQL?\n[0 matching lines]", mtxt)
 
         # 3. sunbeam_search_repo ranks auth.py and skips node_modules + binary
         r_repo = self.client.call(

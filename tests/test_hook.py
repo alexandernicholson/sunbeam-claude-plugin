@@ -225,7 +225,8 @@ class TestSunbeamPluginV2(unittest.TestCase):
         })
         self.assertIsNotNone(out)
         upd = out["hookSpecificOutput"]["updatedToolOutput"]
-        self.assertIn("Sunbeam · Bash", upd["stdout"])
+        self.assertIn("[showing 3/160 lines — full output at ", upd["stdout"])
+        self.assertNotIn("[Sunbeam ·", upd["stdout"])
         self.assertEqual(upd["interrupted"], False)
         self.assertIn("Why did pytest fail?", _MockSunbeamHandler.last_payload["query"])
         self.assertEqual(_MockSunbeamHandler.last_headers.get("x-session-id"), sid)
@@ -265,7 +266,9 @@ class TestSunbeamPluginV2(unittest.TestCase):
         })
         self.assertIsNotNone(res_high)
         self.assertAlmostEqual(_MockSunbeamHandler.last_payload["budget"], 0.12, places=3)
-        self.assertIn("adaptive", res_high["hookSpecificOutput"]["updatedToolOutput"]["file"]["content"])
+        upd_content = res_high["hookSpecificOutput"]["updatedToolOutput"]["file"]["content"]
+        self.assertIn("[showing 3/65 lines — Read(offset, limit) for other ranges]", upd_content)
+        self.assertNotIn("[Sunbeam ·", upd_content)
 
     def test_pre_compact_and_post_compact_anchor_roundtrip(self):
         sid = "test-compact-anchor"
@@ -304,7 +307,8 @@ class TestSunbeamPluginV2(unittest.TestCase):
         })
         anchor = sunbeam_hook.handle_post_compact({"session_id": sid})
         self.assertIsNotNone(anchor)
-        self.assertIn("Sunbeam Compaction Anchor", anchor)
+        self.assertIn("Key verbatim evidence from earlier turns:", anchor)
+        self.assertNotIn("[Sunbeam", anchor)
         # Consumed once so subsequent non-compact starts don't re-inject stale anchors
         self.assertIsNone(sunbeam_hook.handle_post_compact({"session_id": sid}))
 
@@ -337,7 +341,8 @@ class TestSunbeamPluginV2(unittest.TestCase):
         })
         self.assertIsNotNone(bash_err)
         self.assertEqual(bash_err["hookSpecificOutput"]["updatedToolOutput"]["stdout"], "ok\n")
-        self.assertIn("Sunbeam · Bash", bash_err["hookSpecificOutput"]["updatedToolOutput"]["stderr"])
+        self.assertIn("[showing 3/160 lines — full output at ", bash_err["hookSpecificOutput"]["updatedToolOutput"]["stderr"])
+        self.assertNotIn("[Sunbeam ·", bash_err["hookSpecificOutput"]["updatedToolOutput"]["stderr"])
 
         # Real Claude Code JSONL: tool_result inside role="user" must NOT overwrite latest_user
         tfile = Path(self.tmp.name) / "real_cc.jsonl"
@@ -386,7 +391,8 @@ class TestSunbeamPluginV2(unittest.TestCase):
             "tool_response": {"content": doc},
         })
         self.assertIsNotNone(nh)
-        self.assertIn("0/150 relevant lines", nh["hookSpecificOutput"]["updatedToolOutput"]["content"])
+        self.assertIn("0/150 matching lines", nh["hookSpecificOutput"]["updatedToolOutput"]["content"])
+        self.assertNotIn("[Sunbeam ·", nh["hookSpecificOutput"]["updatedToolOutput"]["content"])
 
         piped_doc = "\n".join(f"piped_grep_row_{i}: candidate entry {i}" for i in range(150))
         nh_piped = sunbeam_hook.handle_post_tool({
@@ -396,7 +402,8 @@ class TestSunbeamPluginV2(unittest.TestCase):
             "tool_response": {"stdout": piped_doc, "stderr": ""},
         })
         self.assertIsNotNone(nh_piped)
-        self.assertIn("0/150 relevant lines", nh_piped["hookSpecificOutput"]["updatedToolOutput"]["stdout"])
+        self.assertIn("0/150 matching lines", nh_piped["hookSpecificOutput"]["updatedToolOutput"]["stdout"])
+        self.assertNotIn("[Sunbeam ·", nh_piped["hookSpecificOutput"]["updatedToolOutput"]["stdout"])
 
         cmake_doc = "\n".join(
             [
@@ -413,7 +420,8 @@ class TestSunbeamPluginV2(unittest.TestCase):
         })
         self.assertIsNotNone(nh_cat)
         cat_out = nh_cat["hookSpecificOutput"]["updatedToolOutput"]["stdout"]
-        self.assertIn("preview", cat_out)
+        self.assertIn("[showing 27/150 lines — full output at ", cat_out)
+        self.assertNotIn("[Sunbeam ·", cat_out)
         self.assertNotIn("0/150 relevant lines", cat_out)
         self.assertIn("cmake_minimum_required(VERSION 3.24)", cat_out)
         self.assertIn("set(OPT_75 ON)", cat_out)
@@ -427,7 +435,8 @@ class TestSunbeamPluginV2(unittest.TestCase):
         })
         self.assertIsNotNone(nh_read)
         read_out = nh_read["hookSpecificOutput"]["updatedToolOutput"]["file"]["content"]
-        self.assertIn("preview", read_out)
+        self.assertIn("[showing 27/150 lines — Read(offset, limit) for other ranges]", read_out)
+        self.assertNotIn("[Sunbeam ·", read_out)
         self.assertNotIn("0/150 relevant lines", read_out)
         self.assertIn("set(OPT_25 ON)", read_out)
 
@@ -707,7 +716,8 @@ class TestSunbeamPluginV2(unittest.TestCase):
         })
         self.assertIsNotNone(wf)
         upd_wf = wf["hookSpecificOutput"]["updatedToolOutput"]
-        self.assertIn("Sunbeam · WebFetch", upd_wf["result"])
+        self.assertIn("[showing 3/150 lines — full output at ", upd_wf["result"])
+        self.assertNotIn("[Sunbeam ·", upd_wf["result"])
         self.assertEqual(upd_wf["bytes"], len(upd_wf["result"].encode("utf-8")))
         self.assertIn("https://docs.example.org/api", _MockSunbeamHandler.last_payload["query"])
 
@@ -721,7 +731,9 @@ class TestSunbeamPluginV2(unittest.TestCase):
             "tool_response": {"result": wf_nh_doc},
         })
         self.assertIsNotNone(wf_nh)
-        self.assertIn("preview", wf_nh["hookSpecificOutput"]["updatedToolOutput"]["result"])
+        wf_nh_res = wf_nh["hookSpecificOutput"]["updatedToolOutput"]["result"]
+        self.assertIn("Changelog release 0", wf_nh_res)
+        self.assertNotIn("[Sunbeam ·", wf_nh_res)
         _MockSunbeamHandler.mode = "hit"
 
         # 2. External MCP tool: folds text blocks, keeps image blocks verbatim, scrubs secret keys from query
@@ -737,7 +749,8 @@ class TestSunbeamPluginV2(unittest.TestCase):
         })
         self.assertIsNotNone(ext)
         blocks = ext["hookSpecificOutput"]["updatedToolOutput"]
-        self.assertIn("Sunbeam · mcp__github__get_issue", blocks[0]["text"])
+        self.assertIn("[showing 3/150 lines — full output at ", blocks[0]["text"])
+        self.assertNotIn("[Sunbeam ·", blocks[0]["text"])
         self.assertEqual(blocks[1]["data"], "iVBORw0KGgo=")
         self.assertNotIn("SUPER_SECRET_SHOULD_NOT_APPEAR", _MockSunbeamHandler.last_payload["query"])
 

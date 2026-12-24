@@ -205,7 +205,7 @@ class TestV10Features(unittest.TestCase):
             cfg, _ = sunbeam_config.load_effective_config()
             out, is_err = sunbeam_mcp._handle_find({"query": "verify_jwt caller chain", "max_files": 5}, cfg)
             self.assertFalse(is_err)
-            self.assertIn("1 cross-file pass", out)
+            self.assertIn("🔍 Find:", out)
             self.assertIn("a_auth.py", out)
             self.assertIn("z_caller.py", out)
             # Only 1 spotlight call (<=max_files skips Stage 1!) and files packed alphabetically for KV prefix reuse
@@ -257,7 +257,8 @@ class TestV10Features(unittest.TestCase):
             # Valid working diff packs `<git-diff:HEAD>` + `app.py` in ONE pass and NEVER leaks `.env`!
             out, is_err = sunbeam_mcp._handle_diff({"query": "find broken callers"}, cfg)
             self.assertFalse(is_err)
-            self.assertIn("Sunbeam Diff", out)
+            self.assertIn("Diff (HEAD,", out)
+            self.assertNotIn("[Sunbeam", out)
             self.assertIn("<git-diff:HEAD>", out)
             self.assertIn("app.py", out)
             self.assertIn("bug_needle", out)
@@ -307,7 +308,8 @@ class TestV10Features(unittest.TestCase):
             cfg, _ = sunbeam_config.load_effective_config()
             out, is_err = sunbeam_mcp._handle_recall({"query": "What was the exact REDIS error code?"}, cfg)
             self.assertFalse(is_err)
-            self.assertIn("Sunbeam Recall", out)
+            self.assertIn("Archived session memory", out)
+            self.assertNotIn("[Sunbeam", out)
             self.assertIn("REDIS_ERR_9941", out)
             self.assertIn("tool_spill:Bash", out)
 
@@ -467,7 +469,8 @@ class TestV10Features(unittest.TestCase):
                 cfg,
             )
             self.assertFalse(is_err)
-            self.assertIn("🔍 Sunbeam Find:", txt)
+            self.assertIn("🔍 Find:", txt)
+            self.assertNotIn("Sunbeam", txt)
             self.assertIn("2,601 ranked", txt)
             self.assertIn("τ 0.20", txt)
             self.assertIn("━━━━━━ 0.94 pkg_25/z_verify_jwt_target.py", txt)

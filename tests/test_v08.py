@@ -263,7 +263,8 @@ class TestSunbeamV08(unittest.TestCase):
                 }
             )
             self.assertIsNotNone(c_out)
-            self.assertIn("capped 1 huge line(s)", c_out["hookSpecificOutput"]["updatedToolOutput"]["stdout"])
+            self.assertIn("capped 1 long line(s)", c_out["hookSpecificOutput"]["updatedToolOutput"]["stdout"])
+            self.assertNotIn("[Sunbeam ·", c_out["hookSpecificOutput"]["updatedToolOutput"]["stdout"])
 
     # ── Milestone B: supersedeReads + Dual-Probe Compact + Early Auto-Shake ──
 
@@ -307,8 +308,9 @@ class TestSunbeamV08(unittest.TestCase):
 
             fork_rows = [json.loads(ln) for ln in Path(res["fork_path"]).read_text(encoding="utf-8").splitlines() if ln.strip()]
             by_u = {r["uuid"]: r for r in fork_rows if r.get("uuid")}
-            self.assertIn("Superseded Read(alpha.py)", by_u[r1]["message"]["content"][0]["content"])
-            self.assertTrue(by_u[r2]["message"]["content"][0]["content"].startswith("[Sunbeam · Shake · Read ·"))
+            self.assertIn("[superseded Read(alpha.py)", by_u[r1]["message"]["content"][0]["content"])
+            self.assertIn("lines omitted — call sunbeam_recall(query) to recover]", by_u[r2]["message"]["content"][0]["content"])
+            self.assertNotIn("[Sunbeam ·", by_u[r2]["message"]["content"][0]["content"])
 
     def test_milestone_b_dual_probe_spotlight_compact_and_fallback(self):
         sid = str(uuid.uuid4())
@@ -353,9 +355,14 @@ class TestSunbeamV08(unittest.TestCase):
             self.assertEqual(srv.last_spotlight["thinking"], "med")
             self.assertEqual(r1["granularity"], "region")
             self.assertGreaterEqual(r1["turns_verbatim"], 1)
-            # Auth turn kept verbatim in summary!
+            # Auth turn kept verbatim as REAL native JSONL rows — zero [Sunbeam Verbatim Evidence] or score headers!
             fork_txt = Path(r1["fork_path"]).read_text(encoding="utf-8")
-            self.assertIn("Turn 2 (verbatim", fork_txt)
+            fork_rows = [json.loads(ln) for ln in fork_txt.splitlines() if ln.strip()]
+            self.assertIn("auth.py", fork_txt)
+            self.assertNotIn("[Sunbeam Verbatim Evidence]", fork_txt)
+            self.assertNotIn("Turn 2 (verbatim", fork_txt)
+            self.assertNotIn("score 0.", fork_txt)
+            self.assertFalse(any(r.get("isCompactSummary") for r in fork_rows))
 
             # 2) Repeat compact hits 15-min spotlight + fold cache (0 new network calls!)
             sp_before, f_before = srv.spotlight_calls, srv.fold_calls
@@ -451,8 +458,8 @@ class TestSunbeamV08(unittest.TestCase):
                 cfg,
             )
             self.assertFalse(is_err)
-            self.assertIn("spotlight_l12", txt)
-            self.assertIn("cross-file pass", txt)
+            self.assertIn("🔍 Find:", txt)
+            self.assertNotIn("Sunbeam", txt)
             # Stage 1 (low) + Stage 2 single-pass cross-file spotlight (high) = 2 /v1/spotlight calls total!
             self.assertEqual(srv.spotlight_calls, 2)
             # Pinned explicitly named file MUST appear #1 with `pinned` tag!
@@ -470,7 +477,6 @@ class TestSunbeamV08(unittest.TestCase):
                 cfg,
             )
             self.assertFalse(is_err_fb)
-            self.assertIn("lexical_fallback", txt_fb)
             self.assertIn("`auth_service.py`", txt_fb)
 
     def test_v08_audit_hardening_post_compact_line_numbers_globs_secrets_and_pending_reads(self):
@@ -652,6 +658,107 @@ class TestSunbeamV08(unittest.TestCase):
             self.assertEqual(cp["granularity"], "region")
             ftxt = Path(cp["fork_path"]).read_text(encoding="utf-8")
             self.assertIn("FATAL_POOL_EXHAUSTED_AT_4500", ftxt)
+            self.assertNotIn("[Sunbeam Verbatim Evidence]", ftxt)
+            self.assertNotIn("score 0.", ftxt)
+
+            # 4) Native omp-style pruning strips pre-tail thinking blocks, drops omitted tangent turns atomically,
+            # and preserves exact 1:1 tool_use <-> tool_result pairing across kept native rows!
+            nsid = str(uuid.uuid4())
+            ntp = self.proj_dir / f"{nsid}.jsonl"
+            u1, a1, tr1, u2, a2, tr2, u3, a3 = [str(uuid.uuid4()) for _ in range(8)]
+            nrows = [
+                {"type": "user", "uuid": u1, "parentUuid": None, "sessionId": nsid, "message": {"role": "user", "content": "Unrelated lunch chat"}},
+                {"type": "assistant", "uuid": a1, "parentUuid": u1, "sessionId": nsid, "message": {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "long private reasoning " * 100, "signature": "sig1"},
+                    {"type": "tool_use", "id": "tu_tan", "name": "Bash", "input": {"command": "echo tangent"}},
+                ]}},
+                {"type": "user", "uuid": tr1, "parentUuid": a1, "sessionId": nsid, "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_tan", "content": ("tangent noise line\n" * 80)}
+                ]}},
+                {"type": "user", "uuid": u2, "parentUuid": tr1, "sessionId": nsid, "message": {"role": "user", "content": "Fix priority auth bug in auth.py"}},
+                {"type": "assistant", "uuid": a2, "parentUuid": u2, "sessionId": nsid, "message": {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "older thinking block to strip " * 80, "signature": "sig2"},
+                    {"type": "tool_use", "id": "tu_auth", "name": "Edit", "input": {"file_path": "/repo/auth.py"}},
+                ]}},
+                {"type": "user", "uuid": tr2, "parentUuid": a2, "sessionId": nsid, "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_auth", "content": "Edited /repo/auth.py: priority token_ttl = 3600"}
+                ]}},
+                {"type": "user", "uuid": u3, "parentUuid": tr2, "sessionId": nsid, "message": {"role": "user", "content": "Verify priority auth tests"}},
+                {"type": "assistant", "uuid": a3, "parentUuid": u3, "sessionId": nsid, "message": {"role": "assistant", "content": [{"type": "text", "text": "Running tests."}]}},
+            ]
+            ntp.write_text("\n".join(json.dumps(r) for r in nrows) + "\n", encoding="utf-8")
+            ncp = sunbeam_shake.compact_session(ntp, keep_recent_turns=1)
+            self.assertTrue(ncp["ok"])
+            frows = [json.loads(ln) for ln in Path(ncp["fork_path"]).read_text(encoding="utf-8").splitlines() if ln.strip()]
+            # Zero synthetic isCompactSummary walls & zero pre-tail thinking blocks!
+            self.assertFalse(any(r.get("isCompactSummary") for r in frows))
+            for r in frows:
+                c = (r.get("message") or {}).get("content") if isinstance(r.get("message"), dict) else None
+                if isinstance(c, list):
+                    self.assertFalse(any(isinstance(b, dict) and b.get("type") == "thinking" for b in c))
+            # Exact 1:1 tool_use <-> tool_result pairing across all kept rows
+            tu_ids = {
+                b["id"]
+                for r in frows if isinstance(r.get("message"), dict) and isinstance(r["message"].get("content"), list)
+                for b in r["message"]["content"] if isinstance(b, dict) and b.get("type") == "tool_use"
+            }
+            tr_ids = {
+                b["tool_use_id"]
+                for r in frows if isinstance(r.get("message"), dict) and isinstance(r["message"].get("content"), list)
+                for b in r["message"]["content"] if isinstance(b, dict) and b.get("type") == "tool_result"
+            }
+            self.assertEqual(tu_ids, tr_ids)
+            self.assertIn("tu_auth", tu_ids)
+            self.assertIn("token_ttl = 3600", Path(ncp["fork_path"]).read_text(encoding="utf-8"))
+
+            # 5) Helium + Neon v1.2.0 invariants:
+            #    (a) Role alternation coalescing across thinking-only rows & leading assistant behind system row
+            #    (b) Huge 160KB single-line blob is capped even under /v1/spotlight (never sneaks through verbatim!)
+            #    (c) Re-compacting an already-compacted session is idempotent (no duplicate omitted footers!)
+            #    (d) is_already_folded never false-positives on multi-line docs or generic `[showing 5/10 lines]`
+            san = sunbeam_shake._sanitize_combined_native_chain(
+                [
+                    {"type": "system", "uuid": "s0", "content": "note"},
+                    {"type": "assistant", "uuid": "a_orphan", "message": {"role": "assistant", "content": [{"type": "text", "text": "orphan"}]}},
+                    {"type": "user", "uuid": "u_a", "isCompactSummary": True, "isVisibleInTranscriptOnly": True, "message": {"role": "user", "content": "first"}},
+                    {"type": "user", "uuid": "u_b", "message": {"role": "user", "content": "second"}},
+                    {"type": "assistant", "uuid": "a_1", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "tu_keep", "name": "Read", "input": {}}, {"type": "tool_use", "id": "tu_dangling", "name": "Bash", "input": {}}]}},
+                    {"type": "user", "uuid": "u_tr", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_keep", "content": "ok"}]}},
+                    {"type": "user", "uuid": "u_tail", "message": {"role": "user", "content": "next prompt"}},
+                ]
+            )
+            conv_roles = [r["type"] for r in san if r.get("type") in ("user", "assistant")]
+            self.assertEqual(conv_roles, ["user", "assistant", "user"])
+            # Merging a real human prompt into a prior isCompactSummary clears stale summary flags!
+            self.assertFalse(bool(san[1].get("isCompactSummary")))
+            self.assertFalse(bool(san[1].get("isVisibleInTranscriptOnly")))
+            # Merged user row puts tool_result BEFORE text!
+            self.assertEqual(san[-1]["message"]["content"][0]["type"], "tool_result")
+            self.assertEqual(san[-1]["message"]["content"][1]["type"], "text")
+            # Dangling tu_dangling stripped!
+            self.assertEqual([b["id"] for b in san[2]["message"]["content"]], ["tu_keep"])
+
+            # Huge 160KB single-line paste under /v1/spotlight MUST shrink cleanly (not bypass as verbatim!)
+            bsid = str(uuid.uuid4())
+            btp = self.proj_dir / f"{bsid}.jsonl"
+            bu1, ba1, bu2, ba2 = [str(uuid.uuid4()) for _ in range(4)]
+            brows = [
+                {"type": "user", "uuid": bu1, "parentUuid": None, "sessionId": bsid, "message": {"role": "user", "content": "priority " + ("x" * 160_000)}},
+                {"type": "assistant", "uuid": ba1, "parentUuid": bu1, "sessionId": bsid, "message": {"role": "assistant", "content": [{"type": "text", "text": "Noted priority blob."}]}},
+                {"type": "user", "uuid": bu2, "parentUuid": ba1, "sessionId": bsid, "message": {"role": "user", "content": "Continue priority work"}},
+                {"type": "assistant", "uuid": ba2, "parentUuid": bu2, "sessionId": bsid, "message": {"role": "assistant", "content": [{"type": "text", "text": "Continuing."}]}},
+            ]
+            btp.write_text("\n".join(json.dumps(r) for r in brows) + "\n", encoding="utf-8")
+            bcp = sunbeam_shake.compact_session(btp, keep_recent_turns=1)
+            self.assertTrue(bcp["ok"])
+            self.assertLess(bcp["post_tokens"], 5_000)
+
+            # is_already_folded rejects multi-line files & generic `[showing 5/10 lines]`
+            self.assertFalse(sunbeam_client.is_already_folded("[superseded Read(x)]\nline 2\nline 3"))
+            self.assertFalse(sunbeam_client.is_already_folded("log line 1\n[showing 5/10 lines]"))
+            self.assertTrue(sunbeam_client.is_already_folded("code\n[showing 5/10 lines — Read(offset, limit) for other ranges]"))
+            self.assertTrue(sunbeam_client.is_already_folded("code\n[... 50 lines omitted — call sunbeam_recall(query) to recover]"))
+            self.assertTrue(sunbeam_client.is_already_folded("[superseded Read(foo.py) (edited later) — call sunbeam_recall(query) to recover]"))
 
 
 if __name__ == "__main__":

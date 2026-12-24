@@ -507,11 +507,11 @@ def _fold_single_stream(
                 spill_p = save_spill_artifact(session_id, tool_name, raw_text) if (is_non_file and session_id) else ""
                 capped, n_cap = cap_long_lines(raw_text, max_line_chars=PATHOLOGICAL_LINE_CAP, spill_path=spill_p, raw_offsets=True)
                 if n_cap > 0 and len(capped) < int(len(raw_text) * 0.85):
-                    banner = f"[Sunbeam · {tool_name} · capped {n_cap} huge line(s)"
+                    footer = f"[capped {n_cap} long line(s)"
                     if spill_p:
-                        banner += f" · Read({spill_p}) for full text"
-                    banner += "]"
-                    out_c = f"{banner}\n{capped}"
+                        footer += f" — Read({spill_p}) for full text"
+                    footer += "]"
+                    out_c = f"{capped}\n{footer}"
                     if len(out_c) < len(raw_text):
                         f_range = (start_line, start_line + n_lines - 1) if (tool_name == "Read" and file_path) else None
                         update_shape_state(
@@ -580,7 +580,6 @@ def _fold_single_stream(
     n_kept = max(0, int(res.get("n_kept") or 0))
     tier = str(res.get("abstention_tier") or "hit")
     lat_ms = max(0.0, float(res.get("latency_ms") or 0.0))
-    pressure_tag = " · adaptive" if pressure_mode else ""
     spill_path = save_spill_artifact(session_id, tool_name, work_text) if (shape_enabled and is_non_file and session_id) else ""
 
     shown_lines: list[str] = []
@@ -615,26 +614,22 @@ def _fold_single_stream(
 
     if tier == "no_hits":
         if spill_path:
-            hint = f"Read({spill_path}) if you need raw lines."
+            hint = f"Read({spill_path}) for full output"
         elif tool_name == "Read":
-            hint = "Re-run Read with offset/limit if you need raw lines."
+            hint = "call Read(file_path, offset, limit) for raw lines"
         else:
-            hint = "Narrow the command/pattern if you need specific lines."
-        folded_text = f"[Sunbeam · {tool_name} · 0/{work_n_lines} relevant lines · {effort} · {lat_ms:.0f}ms · {hint}]"
+            hint = "narrow the command or pattern for specific lines"
+        folded_text = f"[0/{work_n_lines} matching lines — {hint}]"
         hidden_lines = list(work_lines)
     else:
         if spill_path:
-            zoom_hint = f" · Read({spill_path}, offset, limit) to inspect hidden lines"
-        elif tool_name == "Read" or not allow_empty_abstention:
-            zoom_hint = " · Read(offset,limit) to zoom"
+            zoom_hint = f" — full output at {spill_path}"
+        elif tool_name == "Read":
+            zoom_hint = " — Read(offset, limit) for other ranges"
         else:
-            zoom_hint = ""
-        tier_tag = f" · {tier}" if tier != "hit" else ""
-        banner = (
-            f"[Sunbeam · {tool_name} · {n_kept}/{work_n_lines} lines (-{comp_pct:.1f}%)"
-            f"{tier_tag}{pressure_tag} · {effort} · {lat_ms:.0f}ms{zoom_hint}]"
-        )
-        folded_text = f"{banner}\n{folded}"
+            zoom_hint = " — narrow query for full output"
+        footer = f"[showing {n_kept}/{work_n_lines} lines{zoom_hint}]"
+        folded_text = f"{folded}\n{footer}"
 
     if len(folded_text) >= len(raw_text):
         _debug(cfg, f"skip non-shrinking fold ({len(folded_text)} >= {len(raw_text)} chars)")
@@ -1215,16 +1210,12 @@ def handle_pre_compact(event: dict[str, Any]) -> int:
     max_chars = min(int(cfg.get("compact_max_chars", 256000)), 64_000)
     if len(folded) > max_chars:
         cut = folded.rfind("\n", 0, max_chars)
-        folded = folded[: cut if cut > max_chars // 2 else max_chars] + "\n... [anchor truncated to compact_max_chars] ..."
+        folded = folded[: cut if cut > max_chars // 2 else max_chars] + "\n... [truncated]"
 
     n_lines = max(1, int(res.get("n_lines") or len(doc.splitlines())))
     n_kept = max(0, int(res.get("n_kept") or len(folded.splitlines())))
     lat_ms = max(0.0, float(res.get("latency_ms") or 0.0))
-    anchor_text = (
-        f"[Sunbeam Compaction Anchor · preserved {n_kept}/{n_lines} verbatim evidence lines · {lat_ms:.0f}ms]\n"
-        f"{folded}\n"
-        f"[/Sunbeam Compaction Anchor]\n"
-    )
+    anchor_text = f"Key verbatim evidence from earlier turns:\n{folded}\n"
     if _write_secure(_compact_anchor_path(session_id), anchor_text):
         _record_stat({
             "ts": round(time.time(), 1),
@@ -1759,10 +1750,7 @@ def handle_subagent_start(event: dict[str, Any]) -> dict[str, Any] | None:
         "tokens_in": int(res.get("tokens_in") or 0),
         "cached_tokens": int(res.get("cached_tokens") or 0),
     })
-    ctx = (
-        f"[Sunbeam · Parent Context Spotlight for {agent_type} · {n_kept}/{len(ex_lines)} lines · {lat_ms:.0f}ms]\n"
-        f"{folded}"
-    )
+    ctx = f"Relevant context from parent session:\n{folded}"
     _write_secure(cache_path, ctx)
     return {
         "hookSpecificOutput": {

@@ -161,9 +161,39 @@ def strip_control(text: str) -> str:
     return _CTRL_RE.sub("", strip_ansi(text)).replace("\r", " ").replace("\n", " ")
 
 
+_NEUTRAL_FOLDED_PREFIXES = (
+    "[superseded Read(",
+    "[omitted ",
+    "[no matching lines in ",
+    "[0/",
+)
+_NEUTRAL_FOLDED_FOOTER_RE = re.compile(
+    r"^\[(?:"
+    r"showing \d+/\d+ lines — (?:full output at .+|Read\(offset, limit\) for other ranges|narrow query for full output)"
+    r"|\.\.\. \d+ lines omitted — call sunbeam_recall\(query\) to recover"
+    r"|capped \d+ long line\(s\)(?: — Read\(.+\) for full text)?"
+    r")\]$"
+)
+
+
 def is_already_folded(text: str) -> bool:
-    s = text.lstrip()
-    return any(s.startswith(p) for p in ALREADY_FOLDED_PREFIXES)
+    s = (text or "").strip()
+    if not s:
+        return False
+    if any(s.startswith(p) for p in ALREADY_FOLDED_PREFIXES):
+        return True
+    lines = split_lines_lf(s)
+    if not lines:
+        return False
+    if len(lines) == 1 and any(lines[0].startswith(p) for p in _NEUTRAL_FOLDED_PREFIXES):
+        ln0 = lines[0].strip()
+        if ln0.endswith("]") and (
+            "sunbeam_recall(" in ln0
+            or "matching lines — " in ln0
+            or ln0.startswith("[superseded Read(")
+        ):
+            return True
+    return bool(_NEUTRAL_FOLDED_FOOTER_RE.match(lines[-1].strip()))
 
 
 def redact_secret_text(text: str) -> str:
