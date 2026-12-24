@@ -702,8 +702,80 @@ def _unlink_sentinel_safe(target: str) -> None:
             pass
 
 
+def _record_reload_result(
+    *,
+    ok: bool,
+    backend: str,
+    target: str,
+    session_id: str,
+    stage: str = "",
+    returncode: int = 0,
+    stderr: str = "",
+) -> None:
+    """Persists the latest reload outcome for diagnostics without ever failing dispatch."""
+    try:
+        payload = {
+            "ts": round(time.time(), 2),
+            "ok": bool(ok),
+            "backend": backend,
+            "target": target,
+            "session_id": session_id,
+            "stage": stage,
+            "returncode": int(returncode),
+            "stderr": strip_control(stderr).strip()[:240],
+        }
+        write_secure(STATE_DIR / "last_reload.json", json.dumps(payload))
+    except Exception:
+        pass
+
+
+def _hc_resume_keys(sid: str) -> list[str]:
+    """Builds unwrapped `hc keys` token sequence for `/resume <uuid>` (never bracketed-pasted or `<hc>`-wrapped)."""
+    cmd = f"/resume {sid.strip().lower()}"
+    return ["space" if ch == " " else ch for ch in cmd]
+
+
+def _wait_hc_ready(hc_bin: str, target: str, claude_pid: int, *, timeout_s: float = 3.5) -> tuple[bool, str]:
+    """Polls `hc get --json <target>` until the Herdr terminal is live, idle, and foregrounded on `claude_pid`."""
+    deadline = time.monotonic() + max(0.5, timeout_s)
+    last_state = ""
+    while time.monotonic() < deadline:
+        try:
+            r = subprocess.run(
+                [hc_bin, "get", "--json", target],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            if r.returncode != 0 or not r.stdout.strip():
+                time.sleep(0.12)
+                continue
+            obj = json.loads(r.stdout)
+            if not isinstance(obj, dict):
+                time.sleep(0.12)
+                continue
+            if obj.get("state") and obj.get("state") != "live":
+                return False, f"terminal state={obj.get('state')}"
+            fg = obj.get("foreground")
+            if isinstance(fg, dict):
+                fg_pid = int(fg.get("pid") or 0)
+                if fg_pid > 1 and claude_pid > 1 and fg_pid != claude_pid:
+                    return False, f"foreground pid mismatch ({fg_pid} != {claude_pid})"
+            st = obj.get("status")
+            st_name = str(st.get("state") or "").lower() if isinstance(st, dict) else ""
+            last_state = st_name
+            if st_name in ("idle", "done", ""):
+                return True, st_name or "live"
+        except Exception as exc:
+            last_state = str(exc)
+        time.sleep(0.12)
+    return True, f"timeout({last_state})"
+
+
 def _run_dispatch(args: argparse.Namespace) -> int:
-    sid = (args.session_id or "").strip()
+    sid = (args.session_id or "").strip().lower()
     if not is_valid_uuid(sid):
         return 1
     backend = str(args.backend or "").strip()
@@ -719,7 +791,7 @@ def _run_dispatch(args: argparse.Namespace) -> int:
             time.sleep(0.05)
 
     # Brief settle window for Claude Code's TUI to return to the idle prompt
-    time.sleep(0.28)
+    time.sleep(0.35)
 
     # Verify the exact same Claude process is STILL alive (and foreground for keystroke backends!)
     require_fg = backend in ("hc", "tmux", "kitty", "wezterm")
@@ -729,6 +801,15 @@ def _run_dispatch(args: argparse.Namespace) -> int:
             _unlink_sentinel_safe(target)
         elif require_fg:
             copy_to_clipboard(f"/resume {sid}")
+        _record_reload_result(
+            ok=False,
+            backend=backend,
+            target=target,
+            session_id=sid,
+            stage="identity_check",
+            returncode=0,
+            stderr="Claude process exited or lost foreground before dispatch",
+        )
         return 0
 
     resume_cmd = f"/resume {sid}"
@@ -737,86 +818,177 @@ def _run_dispatch(args: argparse.Namespace) -> int:
             hc_bin = shutil.which("hc")
             if not hc_bin:
                 copy_to_clipboard(resume_cmd)
+                _record_reload_result(ok=False, backend=backend, target=target, session_id=sid, stage="which", returncode=1, stderr="hc not found")
                 return 1
-            r = subprocess.run(
-                [hc_bin, "send", target, resume_cmd],
+            ready, reason = _wait_hc_ready(hc_bin, target, claude_pid, timeout_s=3.5)
+            if not ready:
+                copy_to_clipboard(resume_cmd)
+                _record_reload_result(ok=False, backend=backend, target=target, session_id=sid, stage="hc_ready", returncode=0, stderr=reason)
+                return 0
+            if not _verify_claude_identity(claude_pid, claude_lstart, require_foreground=True):
+                copy_to_clipboard(resume_cmd)
+                _record_reload_result(ok=False, backend=backend, target=target, session_id=sid, stage="identity_pre_keys", returncode=0)
+                return 0
+            # IMPORTANT: Never use `hc send` for slash commands — `hc send` bracketed-pastes AND wraps
+            # in `<hc from="...">...</hc>` when invoked from a Herdr terminal, causing Claude Code to
+            # send `/resume <uuid>` to the LLM as plain text. `hc keys` sends raw unwrapped keystrokes.
+            keys = _hc_resume_keys(sid)
+            r1 = subprocess.run(
+                [hc_bin, "keys", target, *keys],
                 stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=6.0,
+                capture_output=True,
+                text=True,
+                timeout=12.0,
                 check=False,
             )
-            if r.returncode != 0:
+            if r1.returncode != 0:
                 copy_to_clipboard(resume_cmd)
-            return 0 if r.returncode == 0 else 1
+                _record_reload_result(
+                    ok=False,
+                    backend=backend,
+                    target=target,
+                    session_id=sid,
+                    stage="hc_keys_text",
+                    returncode=r1.returncode,
+                    stderr=r1.stderr or r1.stdout,
+                )
+                return 1
+            time.sleep(0.08)
+            if not _verify_claude_identity(claude_pid, claude_lstart, require_foreground=True):
+                copy_to_clipboard(resume_cmd)
+                _record_reload_result(ok=False, backend=backend, target=target, session_id=sid, stage="identity_pre_enter", returncode=0)
+                return 0
+            r2 = subprocess.run(
+                [hc_bin, "keys", target, "enter"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=12.0,
+                check=False,
+            )
+            if r2.returncode != 0:
+                copy_to_clipboard(resume_cmd)
+                _record_reload_result(
+                    ok=False,
+                    backend=backend,
+                    target=target,
+                    session_id=sid,
+                    stage="hc_keys_enter",
+                    returncode=r2.returncode,
+                    stderr=r2.stderr or r2.stdout,
+                )
+                return 1
+            _record_reload_result(ok=True, backend=backend, target=target, session_id=sid, stage="hc_keys_ok", returncode=0)
+            return 0
 
         if backend == "tmux" and _TMUX_PANE_RE.fullmatch(target):
             tmux_bin = shutil.which("tmux")
             if not tmux_bin:
                 copy_to_clipboard(resume_cmd)
+                _record_reload_result(ok=False, backend=backend, target=target, session_id=sid, stage="which", returncode=1)
                 return 1
             if not _tmux_pane_matches_claude(tmux_bin, target, info["tty"]):
                 copy_to_clipboard(resume_cmd)
+                _record_reload_result(ok=False, backend=backend, target=target, session_id=sid, stage="tmux_pane_check", returncode=0)
                 return 0
             r1 = subprocess.run(
                 [tmux_bin, "send-keys", "-t", target, "-l", resume_cmd],
                 stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
                 timeout=3.0,
                 check=False,
             )
             if r1.returncode != 0:
                 copy_to_clipboard(resume_cmd)
+                _record_reload_result(ok=False, backend=backend, target=target, session_id=sid, stage="tmux_text", returncode=r1.returncode, stderr=r1.stderr)
                 return 1
             time.sleep(0.08)
             if _verify_claude_identity(claude_pid, claude_lstart, require_foreground=True):
                 r2 = subprocess.run(
                     [tmux_bin, "send-keys", "-t", target, "Enter"],
                     stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
                     timeout=3.0,
                     check=False,
                 )
                 if r2.returncode != 0:
                     copy_to_clipboard(resume_cmd)
+                    _record_reload_result(ok=False, backend=backend, target=target, session_id=sid, stage="tmux_enter", returncode=r2.returncode, stderr=r2.stderr)
                     return 1
+            _record_reload_result(ok=True, backend=backend, target=target, session_id=sid, stage="tmux_ok", returncode=0)
             return 0
 
         if backend == "kitty" and _KITTY_ID_RE.fullmatch(target):
             kitten_bin = shutil.which("kitten")
             if not kitten_bin:
                 copy_to_clipboard(resume_cmd)
+                _record_reload_result(ok=False, backend=backend, target=target, session_id=sid, stage="which", returncode=1)
                 return 1
-            r = subprocess.run(
-                [kitten_bin, "@", "send-text", "--match", f"id:{target}", f"{resume_cmd}\r"],
+            r1 = subprocess.run(
+                [kitten_bin, "@", "send-text", "--match", f"id:{target}", resume_cmd],
                 stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
                 timeout=3.0,
                 check=False,
             )
-            if r.returncode != 0:
+            if r1.returncode != 0:
                 copy_to_clipboard(resume_cmd)
-            return 0 if r.returncode == 0 else 1
+                _record_reload_result(ok=False, backend=backend, target=target, session_id=sid, stage="kitty_text", returncode=r1.returncode, stderr=r1.stderr)
+                return 1
+            time.sleep(0.08)
+            if _verify_claude_identity(claude_pid, claude_lstart, require_foreground=True):
+                r2 = subprocess.run(
+                    [kitten_bin, "@", "send-text", "--match", f"id:{target}", "\r"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=3.0,
+                    check=False,
+                )
+                if r2.returncode != 0:
+                    copy_to_clipboard(resume_cmd)
+                    _record_reload_result(ok=False, backend=backend, target=target, session_id=sid, stage="kitty_enter", returncode=r2.returncode, stderr=r2.stderr)
+                    return 1
+            _record_reload_result(ok=True, backend=backend, target=target, session_id=sid, stage="kitty_ok", returncode=0)
+            return 0
 
         if backend == "wezterm" and _WEZ_ID_RE.fullmatch(target):
             wez_bin = shutil.which("wezterm")
             if not wez_bin:
                 copy_to_clipboard(resume_cmd)
+                _record_reload_result(ok=False, backend=backend, target=target, session_id=sid, stage="which", returncode=1)
                 return 1
-            r = subprocess.run(
-                [wez_bin, "cli", "send-text", "--pane-id", target, "--no-paste", f"{resume_cmd}\r"],
+            r1 = subprocess.run(
+                [wez_bin, "cli", "send-text", "--pane-id", target, "--no-paste", resume_cmd],
                 stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
                 timeout=3.0,
                 check=False,
             )
-            if r.returncode != 0:
+            if r1.returncode != 0:
                 copy_to_clipboard(resume_cmd)
-            return 0 if r.returncode == 0 else 1
+                _record_reload_result(ok=False, backend=backend, target=target, session_id=sid, stage="wezterm_text", returncode=r1.returncode, stderr=r1.stderr)
+                return 1
+            time.sleep(0.08)
+            if _verify_claude_identity(claude_pid, claude_lstart, require_foreground=True):
+                r2 = subprocess.run(
+                    [wez_bin, "cli", "send-text", "--pane-id", target, "--no-paste", "\r"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=3.0,
+                    check=False,
+                )
+                if r2.returncode != 0:
+                    copy_to_clipboard(resume_cmd)
+                    _record_reload_result(ok=False, backend=backend, target=target, session_id=sid, stage="wezterm_enter", returncode=r2.returncode, stderr=r2.stderr)
+                    return 1
+            _record_reload_result(ok=True, backend=backend, target=target, session_id=sid, stage="wezterm_ok", returncode=0)
+            return 0
 
         if backend == "shell_wrapper":
             sp = _validate_sentinel_path(target)
@@ -833,10 +1005,14 @@ def _run_dispatch(args: argparse.Namespace) -> int:
                 time.sleep(0.1)
             if _pid_alive(claude_pid):
                 _unlink_sentinel_safe(target)
+                _record_reload_result(ok=False, backend=backend, target=target, session_id=sid, stage="sigterm_timeout", returncode=0)
+            else:
+                _record_reload_result(ok=True, backend=backend, target=target, session_id=sid, stage="shell_wrapper_ok", returncode=0)
             return 0
-    except Exception:
+    except Exception as exc:
         if backend == "shell_wrapper":
             _unlink_sentinel_safe(target)
+        _record_reload_result(ok=False, backend=backend, target=target, session_id=sid, stage="exception", returncode=1, stderr=str(exc))
         return 1
     return 0
 

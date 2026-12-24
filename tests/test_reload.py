@@ -628,9 +628,11 @@ class TestSunbeamReloadV05(unittest.TestCase):
         )
         self.assertEqual(sunbeam_reload.load_context_window_hint(session_id=sid_sl), 1_000_000)
 
-        # _run_dispatch falls back to clipboard when backend exits non-zero or PID mismatch occurs
+        # _run_dispatch falls back to clipboard when backend exits non-zero or PID mismatch occurs,
+        # and uses raw `hc keys` (NEVER bracketed-pasted / `<hc>`-wrapped `hc send`) on Herdr!
         import argparse as _ap
-        fake_sid = str(uuid.uuid4())
+        fake_sid = str(uuid.uuid4()).upper()
+        fake_sid_low = fake_sid.lower()
         ns = _ap.Namespace(
             backend="hc",
             target="t4z",
@@ -639,18 +641,62 @@ class TestSunbeamReloadV05(unittest.TestCase):
             claude_pid=999999,
             claude_lstart="Wed Dec 23 17:00:00 2026",
         )
+        # Verify _hc_resume_keys lowercases UUID and maps spaces to "space"
+        hc_keys_toks = sunbeam_reload._hc_resume_keys(fake_sid)
+        self.assertEqual(hc_keys_toks[:8], ["/", "r", "e", "s", "u", "m", "e", "space"])
+        self.assertEqual("".join(hc_keys_toks[8:]), fake_sid_low)
+
         with mock.patch("time.sleep"), mock.patch.object(sunbeam_reload, "_verify_claude_identity", return_value=None), mock.patch.object(
             sunbeam_reload, "copy_to_clipboard", return_value=True
         ) as m_clip:
             self.assertEqual(sunbeam_reload._run_dispatch(ns), 0)
-            m_clip.assert_called_once_with(f"/resume {fake_sid}")
+            m_clip.assert_called_once_with(f"/resume {fake_sid_low}")
+
+        hc_get_ok = mock.Mock(
+            returncode=0,
+            stdout=json.dumps({"state": "live", "foreground": {"pid": 999999}, "status": {"state": "idle"}}),
+            stderr="",
+        )
+        hc_keys_fail = mock.Mock(returncode=1, stdout="", stderr="keys failed")
         with mock.patch("time.sleep"), mock.patch.object(
             sunbeam_reload, "_verify_claude_identity", return_value={"tty": "ttys001"}
         ), mock.patch("shutil.which", return_value="/usr/bin/hc"), mock.patch(
-            "subprocess.run", return_value=mock.Mock(returncode=1)
-        ), mock.patch.object(sunbeam_reload, "copy_to_clipboard", return_value=True) as m_clip2:
+            "subprocess.run", side_effect=[hc_get_ok, hc_keys_fail]
+        ) as m_hc_run, mock.patch.object(sunbeam_reload, "copy_to_clipboard", return_value=True) as m_clip2:
             self.assertEqual(sunbeam_reload._run_dispatch(ns), 1)
-            m_clip2.assert_called_once_with(f"/resume {fake_sid}")
+            m_clip2.assert_called_once_with(f"/resume {fake_sid_low}")
+            # Second call MUST be `hc keys`, NEVER `hc send`!
+            self.assertEqual(m_hc_run.call_args_list[1].args[0][:3], ["/usr/bin/hc", "keys", "t4z"])
+
+        # Happy path: `hc get` idle -> `hc keys <t> / r e s u m e space <uuid...>` -> `hc keys <t> enter`
+        hc_keys_ok = mock.Mock(returncode=0, stdout="keys sent", stderr="")
+        with mock.patch("time.sleep"), mock.patch.object(
+            sunbeam_reload, "_verify_claude_identity", return_value={"tty": "ttys001"}
+        ), mock.patch("shutil.which", return_value="/usr/bin/hc"), mock.patch(
+            "subprocess.run", side_effect=[hc_get_ok, hc_keys_ok, hc_keys_ok]
+        ) as m_hc_ok, mock.patch.object(sunbeam_reload, "copy_to_clipboard") as m_clip_no:
+            self.assertEqual(sunbeam_reload._run_dispatch(ns), 0)
+            m_clip_no.assert_not_called()
+            self.assertEqual(m_hc_ok.call_args_list[0].args[0], ["/usr/bin/hc", "get", "--json", "t4z"])
+            self.assertEqual(m_hc_ok.call_args_list[1].args[0][:11], ["/usr/bin/hc", "keys", "t4z", "/", "r", "e", "s", "u", "m", "e", "space"])
+            self.assertEqual(m_hc_ok.call_args_list[2].args[0], ["/usr/bin/hc", "keys", "t4z", "enter"])
+            last_rec = json.loads((self.state_dir / "last_reload.json").read_text(encoding="utf-8"))
+            self.assertTrue(last_rec["ok"])
+            self.assertEqual(last_rec["stage"], "hc_keys_ok")
+
+        # Foreground PID mismatch in `hc get` must abort safely and copy to clipboard!
+        hc_get_wrong_pid = mock.Mock(
+            returncode=0,
+            stdout=json.dumps({"state": "live", "foreground": {"pid": 12345}, "status": {"state": "idle"}}),
+            stderr="",
+        )
+        with mock.patch("time.sleep"), mock.patch.object(
+            sunbeam_reload, "_verify_claude_identity", return_value={"tty": "ttys001"}
+        ), mock.patch("shutil.which", return_value="/usr/bin/hc"), mock.patch(
+            "subprocess.run", return_value=hc_get_wrong_pid
+        ), mock.patch.object(sunbeam_reload, "copy_to_clipboard", return_value=True) as m_clip_pid:
+            self.assertEqual(sunbeam_reload._run_dispatch(ns), 0)
+            m_clip_pid.assert_called_once_with(f"/resume {fake_sid_low}")
 
         # CLI mutually exclusive --reload + --no-reload rejected, /sunbeam:reload local command & responsive box widths
         _, rc_mx = sunbeam_cli.render_compact(["--reload", "--no-reload"], color_mode="never")
