@@ -1,4 +1,4 @@
-# Sunbeam Claude Code Plugin (`v1.2.0`)
+# Sunbeam Claude Code Plugin (`v1.3.0`)
 
 Full-stack, zero-dependency, unshackled model-first attention-trained context folding, single-pass cross-file codebase spotlight, infinite lossless working memory, and native Claude Code UI via a live `sunbeam-server` (`/v1/fold` & `/v1/spotlight`).
 
@@ -19,7 +19,8 @@ Works **hands-free out of the box** with recall-first flagship defaults (**`bala
    - **Zero Model-Facing Telemetry Pollution:** Strips `[Sunbeam · ...]`, `effort`, `ms`, `-%`, `KV`, and `score 0.xx` metadata from all model-facing surfaces (`PostToolUse`, `shake`, `compact`, `SubagentStart`, `PreCompact` anchor, and MCP tools) while keeping rich user visuals in `/sunbeam:*`, `statusLine`, and TUI.
    - **Early Lossless Auto-Shake (`auto_shake_proactive`, default ON) & Instant In-Place Reload:** Shakes bulky tool dumps at `200k` (`1M`) / `100k` (`200k`) with **0 turns dropped**, auto-compacts at 20% below autocompact window, and switches in-place (`same_pid`, `~0.5–1.2s`, zero shell wrapper) via Herdr (`hc keys`), `tmux`, Kitty, or WezTerm. Pass `/compact --native` anytime for a 1-shot escape hatch.
 4. **Native Claude Code UI & Zero-LLM Controls:**
-   - **Native `/plugin` `userConfig`** (Keychain-backed `api_key`), **zero-LLM `/sunbeam:*` commands** (`0` LLM turns, `$0`, works at 100% full context), interactive `/sunbeam:menu`, live responsive Starship-compatible `statusLine`, mouse-enabled `curses` TUI (`sunbeam_cli.py ui`), and `SessionEnd` exit auto-shake with SHA-256 `.jsonl.gz` undo backups + active-session fork-restore (`/sunbeam:restore`).
+   - **Zero-LLM `/sunbeam:spot` Attention Heatmap X-Ray (`omp spot` parity):** Run `/sunbeam:spot` (or `/sunbeam:spot --rules` / `sunbeam_cli.py spot [file|-] [--query "..."] [--json]`) to render a truecolor 5-stop per-line attention heatmap (`0–9` quantile rank + 3-cell fractional block bar + sparkline minimap + hot/cold %) over any file, stdin stream, or your workspace `CLAUDE.md` / `AGENTS.md` / `.claude/rules/*.md`.
+   - **Native `/plugin` `userConfig`** (Keychain-backed `api_key`), **zero-LLM `/sunbeam:*` commands** (`0` LLM turns, `$0`, works at 100% full context), interactive `/sunbeam:menu`, live responsive Starship-compatible `statusLine` (**flashes `☀ compacted 55k→1.3k (-98% · 54k saved)` + tab title `sunbeam -98% (55k→1.3k)` right inside the resumed session with zero model-context pollution**), mouse-enabled `curses` TUI (`sunbeam_cli.py ui`), and `SessionEnd` exit auto-shake with SHA-256 `.jsonl.gz` undo backups + active-session fork-restore (`/sunbeam:restore`).
 
 ---
 

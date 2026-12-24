@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 USER_AGENT = f"sunbeam-claude-plugin/{VERSION}"
 
 CONFIG_DIR = Path.home() / ".config" / "sunbeam-claude-plugin"

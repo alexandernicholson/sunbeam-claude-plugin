@@ -473,6 +473,37 @@ def _estimate_row_message_chars(row: dict[str, Any]) -> int:
     return total
 
 
+def _fmt_tok_short(n: int) -> str:
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.0f}k" if n >= 10_000 else f"{n / 1_000:.1f}k"
+    return str(max(0, int(n)))
+
+
+def _write_session_badge(
+    new_sid: str,
+    *,
+    kind: str,
+    saved_tokens: int,
+    pre_tokens: int = 0,
+    post_tokens: int = 0,
+) -> None:
+    """Stores a temporary visual-only savings badge for the newly resumed fork's statusLine (zero model context!)."""
+    if not new_sid or saved_tokens <= 0:
+        return
+    pct = (100.0 * saved_tokens / pre_tokens) if pre_tokens > 0 else 0.0
+    payload = {
+        "kind": kind,
+        "pre_tokens": int(pre_tokens),
+        "post_tokens": int(post_tokens),
+        "saved_tokens": int(saved_tokens),
+        "pct": round(pct, 1),
+        "ts": round(time.time(), 1),
+    }
+    write_secure(STATE_DIR / f"session_badge_{session_hash(new_sid)}.json", json.dumps(payload))
+
+
 def _is_human_prompt_row(row: dict[str, Any]) -> str | None:
     """Returns cleaned human prompt text if `row` is a real human turn (not meta/tool_result/summary)."""
     if row.get("type") != "user" or row.get("isMeta") or row.get("isCompactSummary") or row.get("isSidechain"):
@@ -1196,7 +1227,7 @@ def shake_session(
                 json.dumps(
                     {
                         "type": "custom-title",
-                        "customTitle": f"sunbeam-shake-{new_sid[:8]}",
+                        "customTitle": f"sunbeam shake -{_fmt_tok_short(est_tokens_saved)}",
                         "sessionId": new_sid,
                     },
                     ensure_ascii=False,
@@ -1205,6 +1236,7 @@ def shake_session(
             )
             fork_path = path.parent / f"{new_sid}.jsonl"
             _write_jsonl_atomic(fork_path, out_lines)
+            _write_session_badge(new_sid, kind="shake", saved_tokens=est_tokens_saved)
             sh_cwd = next((str(r.get("cwd") or "") for r in rows if isinstance(r, dict) and r.get("cwd")), "")
             # Archive actually-folded shaken tool outputs (uses real `results` + `raw_text` keys!)
             try:
@@ -2725,10 +2757,17 @@ def compact_session(
         out_rows.append(rc)
         prev_uuid = new_u
 
+    est_saved = max(0, pre_tokens - post_tokens)
+    save_pct = (100.0 * est_saved / pre_tokens) if pre_tokens > 0 else 0.0
+    compact_title = (
+        f"sunbeam -{save_pct:.0f}% ({_fmt_tok_short(pre_tokens)}→{_fmt_tok_short(post_tokens)})"
+        if est_saved > 0
+        else f"sunbeam-compact-{new_sid[:8]}"
+    )
     out_rows.append(
         {
             "type": "custom-title",
-            "customTitle": f"sunbeam-compact-{new_sid[:8]}",
+            "customTitle": compact_title,
             "sessionId": new_sid,
         }
     )
@@ -2743,6 +2782,13 @@ def compact_session(
 
     fork_path = path.parent / f"{new_sid}.jsonl"
     _write_jsonl_atomic(fork_path, [json.dumps(r, ensure_ascii=False, separators=(",", ":")) for r in out_rows])
+    _write_session_badge(
+        new_sid,
+        kind="compact",
+        saved_tokens=est_saved,
+        pre_tokens=pre_tokens,
+        post_tokens=post_tokens,
+    )
 
     # Archive verbatim pre-compaction history in ~32 KB turn-aligned chunks (never middle-truncated!)
     # and link fork lineage in its own try block so `sunbeam_recall` is 100% lossless across compactions.
@@ -2769,7 +2815,6 @@ def compact_session(
     except Exception:
         pass
 
-    est_saved = max(0, pre_tokens - post_tokens)
     record_stat(
         {
             "ts": round(time.time(), 1),

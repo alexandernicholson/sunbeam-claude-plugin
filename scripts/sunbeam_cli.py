@@ -1547,9 +1547,22 @@ def main() -> int:
         return cmd_resume(sys.argv[2:])
     if sub == "restore":
         return cmd_restore(sys.argv[2:])
+    if sub == "spot":
+        import sunbeam_spot  # noqa: E402
+
+        try:
+            cols = os.get_terminal_size().columns
+        except OSError:
+            cols = 100
+        text, rc = sunbeam_spot.render_spot_command(sys.argv[2:], width=cols, color_mode="auto")
+        if rc == 0:
+            print(text)
+        else:
+            sys.stderr.write(text + "\n")
+        return rc
     sys.stderr.write(
         "Usage: sunbeam_cli.py status | config [...] | ui | statusline [...] | reload [...] | setup | "
-        "fold <file_path> <query> | shake [...] | compact [...] | resume [...] | restore [...]\n"
+        "spot [PATH|--rules] [...] | fold <file_path> <query> | shake [...] | compact [...] | resume [...] | restore [...]\n"
     )
     return 2
 

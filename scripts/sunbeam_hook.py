@@ -731,6 +731,7 @@ _LOCAL_SLASH_PREFIXES = (
     "/sunbeam:restore",
     "/sunbeam:statusline",
     "/sunbeam:reload",
+    "/sunbeam:spot",
 )
 
 
@@ -782,7 +783,7 @@ def _try_local_slash_command(event: dict[str, Any]) -> dict[str, Any] | None:
     sub = head.split(":", 1)[1]
     rest = parts[1].strip() if len(parts) > 1 else ""
     try:
-        args = _split_local_args(rest, allow_multiword_query=(sub in ("compact", "shake")))
+        args = _split_local_args(rest, allow_multiword_query=(sub in ("compact", "shake", "spot")))
     except ValueError:
         return {
             "continue": False,
@@ -837,6 +838,12 @@ def _try_local_slash_command(event: dict[str, Any]) -> dict[str, Any] | None:
             text, _ = sunbeam_cli.render_statusline_cmd(args, width=box_w, color_mode="never")
         elif sub == "reload":
             text, _ = sunbeam_cli.render_reload_cmd(args, width=box_w, color_mode="never")
+        elif sub == "spot":
+            import sunbeam_spot  # noqa: E402
+
+            text, _ = sunbeam_spot.render_spot_command(
+                args, cwd=cwd, width=box_w, color_mode="never", chat_mode=True
+            )
         else:
             return None
         return {"continue": False, "stopReason": f"\n{text}"}

@@ -39,6 +39,7 @@ if _SCRIPT_DIR not in sys.path:
 
 from sunbeam_client import (  # noqa: E402
     LOCK_DIR,
+    STATE_DIR,
     STATS_FILE,
     ensure_secure_dir,
     read_secure,
@@ -111,6 +112,27 @@ def _term_columns() -> int:
         return shutil.get_terminal_size((100, 24)).columns
     except OSError:
         return 100
+
+
+def _load_session_action_badge(session_id: str, *, ctx_tok: int = 0) -> dict[str, Any] | None:
+    """Reads a recent compact/shake flash badge for the newly resumed session (zero model pollution!)."""
+    if not session_id:
+        return None
+    p = STATE_DIR / f"session_badge_{session_hash(session_id)}.json"
+    raw = read_secure(p, max_bytes=4096, max_age_s=240.0)
+    if not raw:
+        return None
+    try:
+        obj = json.loads(raw)
+        if not isinstance(obj, dict):
+            return None
+        post_t = _safe_int(obj.get("post_tokens"), 0)
+        # Once the resumed session grows meaningfully past post-compact size, fade back to normal stats
+        if post_t > 0 and ctx_tok > max(post_t + 12_000, int(post_t * 1.8)):
+            return None
+        return obj
+    except Exception:
+        return None
 
 
 def _load_stats_summary() -> tuple[int, float, int]:
@@ -198,6 +220,31 @@ def render_sunbeam_segment(
     # Tier selected by BOTH total terminal width AND remaining space after upstream statusLine
     wide_tier = cols >= 105 and avail >= 40
     med_tier = cols >= 70 and avail >= 22
+
+    # Highlight recent compact/shake savings right inside the resumed session's live statusLine!
+    p_sid_live = str(payload.get("session_id") or "") if isinstance(payload, dict) else ""
+    badge = _load_session_action_badge(p_sid_live, ctx_tok=ctx_tok)
+    if badge is not None:
+        b_kind = str(badge.get("kind") or "compact")
+        b_saved = max(0, _safe_int(badge.get("saved_tokens"), 0))
+        b_pre = max(0, _safe_int(badge.get("pre_tokens"), 0))
+        b_post = max(0, _safe_int(badge.get("post_tokens"), 0))
+        b_pct = max(0.0, min(99.9, _safe_float(badge.get("pct"), 0.0)))
+        if b_kind == "compact" and b_pre > 0 and b_saved > 0:
+            if wide_tier:
+                return (
+                    f"{icon} {green}compacted {_fmt_tok(b_pre)}→{_fmt_tok(b_post)} "
+                    f"(-{b_pct:.0f}% · {_fmt_tok(b_saved)} saved){rst}"
+                )
+            if med_tier:
+                return f"{icon} {green}-{b_pct:.0f}% ({_fmt_tok(b_pre)}→{_fmt_tok(b_post)}){rst}"
+            return f"{icon} {green}-{b_pct:.0f}%{rst}"
+        if b_kind == "shake" and b_saved > 0:
+            if wide_tier:
+                return f"{icon} {green}shaken -{_fmt_tok(b_saved)} tok{rst} {dim}(0 turns dropped){rst}"
+            if med_tier:
+                return f"{icon} {green}shaken -{_fmt_tok(b_saved)}{rst}"
+            return f"{icon} {green}-{_fmt_tok(b_saved)}{rst}"
 
     if n_ev == 0 and saved == 0:
         if wide_tier:
