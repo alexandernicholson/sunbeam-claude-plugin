@@ -14,12 +14,14 @@ Exposes 8 context-spotlight tools that share the active session's Prefix-KV cach
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import fnmatch
 import hashlib
 import json
 import math
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -60,11 +62,14 @@ DEFAULT_PROTOCOL = "2025-03-26"
 MAX_FILE_BYTES = 4 * 1024 * 1024
 MAX_SLICE_SCAN_BYTES = 32 * 1024 * 1024
 MAX_RAW_TEXT_BYTES = 2 * 1024 * 1024
-MAX_REPO_FILE_BYTES = 1024 * 1024
+MAX_REPO_FILE_BYTES = 2 * 1024 * 1024
 MAX_FIND_FILE_LINES = 6000
-MAX_CROSS_FILE_PACK_CHARS = 180_000
+MAX_CROSS_FILE_PACK_CHARS = 72_000
 MAX_DIFF_BYTES = 512 * 1024
-MAX_REPO_DISCOVERY = 2000
+MAX_REPO_DISCOVERY = 50_000
+LARGE_REPO_DIGEST_CUTOFF = 1_200
+STAGE1_PATH_BATCH_SIZE = 2_500
+DEFAULT_FIND_THRESHOLD = 0.20
 _GIT_REF_RE = re.compile(r"^[A-Za-z0-9_./~^@{}:-]{1,128}$")
 MAX_RPC_LINE_BYTES = 4 * 1024 * 1024
 SKIP_DIRS = frozenset(
@@ -130,11 +135,11 @@ TOOLS_SPEC: list[dict[str, Any]] = [
         "name": "sunbeam_find",
         "description": (
             "Primary cross-file semantic codebase finder — use BEFORE broad Grep/Glob sweeps when locating "
-            "features, call chains, bugs, architecture, or symbols across the repo. Stage 1 ranks up to 2,000 "
-            "workspace files (paths + full-file symbols) in one L12 /v1/spotlight pass while pinning explicitly "
-            "named files; Stage 2 packs candidate files alphabetically into ONE single-pass cross-file "
-            "/v1/spotlight call (primary + callers/deps) that attends across files simultaneously and warms "
-            "the Prefix-KV cache for instant (~1s) follow-up queries."
+            "features, call chains, bugs, architecture, or symbols across small repos or 50,000-file monorepos. "
+            "Stage 1 ranks up to 50,000 workspace files via parallel L12 /v1/spotlight filename/symbol passes + "
+            "ripgrep lexical union while pinning explicitly named files; Stage 2 packs up to 20–50 candidate files "
+            "alphabetically into cross-file /v1/spotlight passes (primary + callers/deps, ~90K tok/pass), filters "
+            "noise below threshold τ (default 0.20), and returns an OMP-style heat-bar summary tree plus inline excerpts."
         ),
         "inputSchema": {
             "type": "object",
@@ -145,16 +150,23 @@ TOOLS_SPEC: list[dict[str, Any]] = [
                 "max_files": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": 25,
-                    "default": 6,
-                    "description": "Maximum Stage-1 candidate files to pack into cross-file Stage 2 (default: 6).",
+                    "maximum": 50,
+                    "default": 20,
+                    "description": "Maximum Stage-1 candidate files to pack into cross-file Stage 2 (default: 20, max: 50).",
                 },
                 "top_k": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": 15,
-                    "default": 5,
-                    "description": "Number of top-ranked files with heat spans to return (default: 5).",
+                    "maximum": 25,
+                    "default": 8,
+                    "description": "Number of top-ranked files with heat spans to return (default: 8, max: 25).",
+                },
+                "threshold": {
+                    "type": "number",
+                    "minimum": 0.0,
+                    "maximum": 0.95,
+                    "default": 0.20,
+                    "description": "Minimum calibrated evidence probability τ to include a hit (default: 0.20, matching omp).",
                 },
                 "effort": {
                     "type": "string",
@@ -354,16 +366,23 @@ TOOLS_SPEC: list[dict[str, Any]] = [
                 "max_files": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": 40,
-                    "default": 10,
-                    "description": "Maximum Stage-1 candidate files to deep-localize (default: 10).",
+                    "maximum": 50,
+                    "default": 20,
+                    "description": "Maximum Stage-1 candidate files to deep-localize (default: 20, max: 50).",
                 },
                 "top_k": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": 15,
-                    "default": 6,
-                    "description": "Number of top-ranked files to return (default: 6).",
+                    "maximum": 25,
+                    "default": 8,
+                    "description": "Number of top-ranked files to return (default: 8, max: 25).",
+                },
+                "threshold": {
+                    "type": "number",
+                    "minimum": 0.0,
+                    "maximum": 0.95,
+                    "default": 0.20,
+                    "description": "Minimum calibrated evidence probability τ to include a hit (default: 0.20).",
                 },
                 "effort": {
                     "type": "string",
@@ -913,18 +932,44 @@ def _match_glob(rel_posix: str, name: str, glob_pat: str) -> bool:
     return False
 
 
-def _is_eligible_repo_file(p: Path, root_real: Path, glob_pat: str) -> bool:
-    name_l = p.name.lower()
+_BINARY_EXTS = frozenset(
+    {
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".svg", ".bmp", ".tiff", ".psd",
+        ".pdf", ".zip", ".tar", ".gz", ".bz2", ".xz", ".7z", ".rar", ".zst",
+        ".wasm", ".so", ".dylib", ".dll", ".exe", ".bin", ".o", ".a", ".pyc", ".pyo",
+        ".class", ".jar", ".war", ".ear", ".whl", ".egg",
+        ".mp3", ".mp4", ".mov", ".avi", ".wav", ".flac", ".ogg", ".webm",
+        ".ttf", ".otf", ".woff", ".woff2", ".eot",
+        ".sqlite", ".sqlite3", ".db", ".mdb", ".parquet", ".arrow", ".pt", ".pth", ".safetensors", ".onnx",
+    }
+)
+
+
+def _is_eligible_rel_path(rel_posix: str, glob_pat: str) -> bool:
+    """Fast pure-string path eligibility check for 50,000-file monorepos (zero disk syscalls!)."""
+    if not rel_posix or rel_posix.startswith("/") or rel_posix.startswith("../") or "/../" in rel_posix or rel_posix == "..":
+        return False
+    parts = rel_posix.split("/")
+    if any(not part or part.startswith(".") or part in SKIP_DIRS for part in parts):
+        return False
+    name = parts[-1]
+    name_l = name.lower()
     if name_l in SKIP_FILENAMES or name_l.endswith((".min.js", ".min.css") + SKIP_SECRET_SUFFIXES):
         return False
+    dot = name_l.rfind(".")
+    if dot > 0 and name_l[dot:] in _BINARY_EXTS:
+        return False
+    if glob_pat and not _match_glob(rel_posix, name, glob_pat):
+        return False
+    return True
+
+
+def _is_eligible_repo_file(p: Path, root_real: Path, glob_pat: str) -> bool:
     try:
         rel_path = p.relative_to(root_real)
     except ValueError:
         return False
-    if any(part.startswith(".") or part in SKIP_DIRS for part in rel_path.parts):
-        return False
-    rel_posix = rel_path.as_posix()
-    if glob_pat and not _match_glob(rel_posix, p.name, glob_pat):
+    if not _is_eligible_rel_path(rel_path.as_posix(), glob_pat):
         return False
     try:
         st = os.lstat(p)
@@ -944,41 +989,32 @@ def _discover_repo_files(root: Path, glob_pat: str = "") -> list[Path]:
             ["git", "-c", "core.fsmonitor=false", "-C", str(root_real), "ls-files", "--cached", "--others", "--exclude-standard"],
             capture_output=True,
             text=True,
-            timeout=3.0,
+            timeout=5.0,
         )
         if r.returncode == 0 and r.stdout.strip():
             used_git = True
             for rel in r.stdout.splitlines():
-                rel = rel.strip()
-                if not rel:
+                rel = rel.strip().replace("\\", "/")
+                if not _is_eligible_rel_path(rel, glob_pat):
                     continue
-                cand = root_real / rel
-                if cand.is_symlink():
-                    continue
-                try:
-                    p = cand.resolve(strict=True)
-                except OSError:
-                    continue
-                if root_real in p.parents and _is_eligible_repo_file(p, root_real, glob_pat):
-                    filtered.append(p)
-                    if len(filtered) >= MAX_REPO_DISCOVERY:
-                        break
+                filtered.append(root_real / rel)
+                if len(filtered) >= MAX_REPO_DISCOVERY:
+                    break
     except Exception:
         pass
 
     if not used_git:
         for dirpath, dirnames, filenames in os.walk(root_real, followlinks=False):
             dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith("."))
+            rel_dir = Path(dirpath).relative_to(root_real).as_posix()
             for fn in sorted(filenames):
+                rel = fn if rel_dir == "." else f"{rel_dir}/{fn}"
+                if not _is_eligible_rel_path(rel, glob_pat):
+                    continue
                 p = Path(dirpath) / fn
                 if p.is_symlink():
                     continue
-                try:
-                    pr = p.resolve(strict=True)
-                    if root_real in pr.parents and _is_eligible_repo_file(pr, root_real, glob_pat):
-                        filtered.append(pr)
-                except OSError:
-                    continue
+                filtered.append(p)
                 if len(filtered) >= MAX_REPO_DISCOVERY:
                     break
             if len(filtered) >= MAX_REPO_DISCOVERY:
@@ -1094,6 +1130,63 @@ def _find_explicitly_named_files(files: list[Path], root_real: Path, query: str)
     return out
 
 
+def _rg_lexical_seeds(root_real: Path, query: str, allowed_rels: set[str], limit: int) -> list[Path]:
+    """
+    Fast parallel lexical seed scan (mirrors `omp` `lexical scan`) using ripgrep when available,
+    falling back to pure path-token matching on 50,000-file repos so files with non-obvious names
+    that literally contain target identifiers are ALWAYS unioned into Stage 2!
+    """
+    q_toks = [t for t in _WORD_RE.findall(query) if len(t) >= 4 and t.lower() not in _STOPWORDS]
+    # Prioritize rarer/longer identifier tokens (snake_case, CamelCase, >= 5 chars)
+    q_toks.sort(key=lambda t: (-("_" in t or any(c.isupper() for c in t[1:])), -len(t), t.lower()))
+    q_toks = list(dict.fromkeys(q_toks))[:6]
+    if not q_toks or limit <= 0:
+        return []
+
+    rg_bin = shutil.which("rg")
+    if rg_bin:
+        pat = "|".join(re.escape(t) for t in q_toks)
+        try:
+            r = subprocess.run(
+                [rg_bin, "--files-with-matches", "--ignore-case", "--max-filesize", "1M", "--no-messages", "-e", pat, "."],
+                cwd=str(root_real),
+                capture_output=True,
+                text=True,
+                timeout=2.5,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                hits: list[tuple[int, str]] = []
+                low_toks = [t.lower() for t in q_toks]
+                for ln in r.stdout.splitlines():
+                    rel = ln.strip().lstrip("./").replace("\\", "/")
+                    if rel in allowed_rels:
+                        rel_l = rel.lower()
+                        p_score = sum(2 for t in low_toks if t in rel_l)
+                        hits.append((p_score, rel))
+                hits.sort(key=lambda x: (-x[0], x[1]))
+                return [root_real / rel for _, rel in hits[:limit]]
+        except Exception:
+            pass
+
+    # Pure-Python path-token fallback (instant even at 50,000 files!)
+    low_toks = [t.lower() for t in q_toks]
+    scored = []
+    for rel in allowed_rels:
+        rel_l = rel.lower()
+        sc = sum(1 for t in low_toks if t in rel_l)
+        if sc > 0:
+            scored.append((sc, rel))
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    return [root_real / rel for _, rel in scored[:limit]]
+
+
+def _render_heat_gauge(score: float) -> str:
+    """Renders OMP-exact 6-segment Unicode heat bar (`━━━━━━` .. `──────`)."""
+    clamped = max(0.0, min(1.0, float(score)))
+    filled = max(0, min(6, int(round(clamped * 6.0))))
+    return ("\u2501" * filled) + ("\u2500" * (6 - filled))
+
+
 def _stage1_spotlight_rank_files(
     files: list[Path],
     root_real: Path,
@@ -1102,35 +1195,50 @@ def _stage1_spotlight_rank_files(
     limit: int,
     timeout_s: float,
     deadline: float,
-) -> tuple[list[tuple[Path, float, bool]], str, float, int, int]:
+) -> tuple[list[tuple[Path, float, bool]], str, float, int, int, int]:
     """
-    Stage 1 of `sunbeam_find`: scores up to 2,000 workspace files (`rel :: top symbols`) in
-    batched `effort="low"` `/v1/spotlight` passes within `deadline`, pinning explicitly named files.
-    Falls back cleanly to `_lexical_rank_candidates` if `/v1/spotlight` is unavailable.
+    Stage 1 of `sunbeam_find` (up to 50,000 workspace files!):
+      - Small/Medium repos (`<= 1,200` files): scores rich `rel :: top symbols` digests in batched
+        `effort="low"` `/v1/spotlight` passes (warm Prefix-KV cache!).
+      - Large monorepos (`> 1,200` files, e.g. 15,000+ Rails/Rust monorepos): scores pure canonical
+        relative file paths in parallel `2,500`-path chunks (`ThreadPoolExecutor(max_workers=4)`)
+        AND unions fast `rg` lexical seeds (matching `omp` `jfind` cascade!), while always pinning
+        explicitly named files.
+    Returns `(candidates, mode, stage1_lat_ms, stage1_tokens_in, stage1_cached_tokens, n_ranked)`.
     """
     pinned_order = _find_explicitly_named_files(files, root_real, query)
     pinned_set = set(pinned_order)
-    catalog_by_path: dict[Path, str] = {}
-    catalog_all: list[tuple[Path, str]] = []
-    for p in files:
-        dig = _extract_file_symbol_digest(p, root_real)
-        if dig is not None:
-            catalog_by_path[p] = dig
-            catalog_all.append((p, dig))
-    if not catalog_by_path:
-        return [], "empty", 0.0, 0, 0
+    large_repo = len(files) > LARGE_REPO_DIGEST_CUTOFF
 
+    catalog_all: list[tuple[Path, str]] = []
+    catalog_by_path: dict[Path, str] = {}
+    if large_repo:
+        for p in files:
+            rel = p.relative_to(root_real).as_posix()
+            catalog_by_path[p] = rel
+            catalog_all.append((p, rel))
+    else:
+        for p in files:
+            dig = _extract_file_symbol_digest(p, root_real)
+            if dig is not None:
+                catalog_by_path[p] = dig
+                catalog_all.append((p, dig))
+
+    if not catalog_by_path:
+        return [], "empty", 0.0, 0, 0, 0
+
+    n_catalog = len(catalog_all)
     pinned_items: list[tuple[Path, float, bool]] = [(p, 1.0, True) for p in pinned_order if p in catalog_by_path]
     unpinned_paths = [p for p, _ in catalog_all if p not in pinned_set]
 
     if not unpinned_paths or len(pinned_items) >= limit:
-        return pinned_items[:limit], "pinned_only", 0.0, 0, 0
+        return pinned_items[:limit], "pinned_only", 0.0, 0, 0, n_catalog
 
     need = max(1, limit - len(pinned_items))
     if len(unpinned_paths) <= need:
-        return pinned_items + [(p, 0.5, False) for p in unpinned_paths], "all_fit", 0.0, 0, 0
+        return pinned_items + [(p, 0.5, False) for p in unpinned_paths], "all_fit", 0.0, 0, 0, n_catalog
 
-    batch_size = 500
+    batch_size = STAGE1_PATH_BATCH_SIZE if large_repo else 600
     scored_unpinned: list[tuple[Path, float, bool]] = []
     stage1_lat = 0.0
     stage1_tin = 0
@@ -1140,13 +1248,16 @@ def _stage1_spotlight_rank_files(
         f"{redact_secret_text(query)[:1200]}"
     )
 
-    # Score the FULL canonical sorted catalog (including pinned files) so item indices stay 100%
-    # invariant across queries and hit Pantheon's Stage-1 Prefix-KV cache!
-    for b_idx in range(0, len(catalog_all), batch_size):
+    chunks = [
+        (b_idx // batch_size, catalog_all[b_idx : b_idx + batch_size])
+        for b_idx in range(0, len(catalog_all), batch_size)
+    ]
+    sess_base = _active_session_id()
+
+    def _score_one_chunk(chunk_idx: int, chunk: list[tuple[Path, str]]) -> tuple[list[tuple[Path, float, bool]], float, int, int, bool]:
         rem = deadline - time.monotonic()
         if rem <= 4.0:
-            break
-        chunk = catalog_all[b_idx : b_idx + batch_size]
+            return [], 0.0, 0, 0, False
         items = [d for _, d in chunk]
         try:
             sp = call_sunbeam_spotlight(
@@ -1154,25 +1265,27 @@ def _stage1_spotlight_rank_files(
                 items=items,
                 questions={"rank": {"probe": probe}},
                 effort="low",
-                budget=min(0.40, max(0.08, need / max(1, len(items)))),
-                session_id=f"{_active_session_id()}-find-s1-{b_idx // batch_size}",
-                timeout_s=min(timeout_s, 12.0, rem),
+                budget=min(0.40, max(0.04, need / max(1, len(items)))),
+                session_id=f"{sess_base}-find-s1-{chunk_idx}",
+                timeout_s=min(timeout_s, 18.0, rem),
                 api_key=str(cfg.get("api_key") or ""),
             )
             ans = (sp.get("answers") or {}).get("rank") if isinstance(sp, dict) else None
             arr = None
+            lat_c = 0.0
             if isinstance(ans, dict):
                 for key in ("evidence_probs", "fused_scores", "scores"):
                     v = ans.get(key)
                     if isinstance(v, list) and len(v) == len(chunk):
                         arr = v
                         break
-                stage1_lat += float(ans.get("latency_ms") or 0.0)
+                lat_c = float(ans.get("latency_ms") or 0.0)
             usage = sp.get("usage") if isinstance(sp, dict) and isinstance(sp.get("usage"), dict) else {}
-            stage1_tin += int(usage.get("input_tokens") or 0)
-            stage1_tc += int(usage.get("cached_tokens") or 0)
+            tin_c = int(usage.get("input_tokens") or 0)
+            tc_c = int(usage.get("cached_tokens") or 0)
             if arr is None:
-                break
+                return [], lat_c, tin_c, tc_c, False
+            out_c: list[tuple[Path, float, bool]] = []
             for (p, _), sc in zip(chunk, arr):
                 if p in pinned_set:
                     continue
@@ -1182,16 +1295,76 @@ def _stage1_spotlight_rank_files(
                         fv = 0.0
                 except (TypeError, ValueError):
                     fv = 0.0
-                scored_unpinned.append((p, fv, False))
+                out_c.append((p, fv, False))
+            return out_c, lat_c, tin_c, tc_c, True
         except Exception:
-            break
+            return [], 0.0, 0, 0, False
+
+    # Parallel lexical seed scan (on large repos, runs concurrently with Spotlight filename batches!)
+    allowed_rels = {p.relative_to(root_real).as_posix() for p in unpinned_paths}
+    lex_seed_paths: list[Path] = []
+    if len(chunks) == 1:
+        out_c, lat_c, tin_c, tc_c, _ = _score_one_chunk(chunks[0][0], chunks[0][1])
+        scored_unpinned.extend(out_c)
+        stage1_lat += lat_c
+        stage1_tin += tin_c
+        stage1_tc += tc_c
+    else:
+        max_w = min(4, len(chunks) + (1 if large_repo else 0))
+        with ThreadPoolExecutor(max_workers=max_w) as pool:
+            futs = [pool.submit(_score_one_chunk, c_idx, ch) for c_idx, ch in chunks]
+            lex_fut = pool.submit(_rg_lexical_seeds, root_real, query, allowed_rels, max(6, need // 2)) if large_repo else None
+            for fut in as_completed(futs):
+                out_c, lat_c, tin_c, tc_c, _ = fut.result()
+                scored_unpinned.extend(out_c)
+                stage1_lat += lat_c
+                stage1_tin += tin_c
+                stage1_tc += tc_c
+            if lex_fut is not None:
+                try:
+                    lex_seed_paths = lex_fut.result()
+                except Exception:
+                    lex_seed_paths = []
 
     if scored_unpinned:
         scored_unpinned.sort(key=lambda x: (-x[1], str(x[0])))
-        return (pinned_items + scored_unpinned[:need])[:limit], "spotlight_l12", stage1_lat, stage1_tin, stage1_tc
+        # Reserve up to 35% of unpinned Stage-2 slots for strong lexical matches not already in top Spotlight
+        if lex_seed_paths:
+            lex_cap = max(3, min(len(lex_seed_paths), need // 3))
+            spot_take = max(1, need - lex_cap)
+            chosen: list[tuple[Path, float, bool]] = list(pinned_items)
+            chosen_set = {p for p, _, _ in chosen}
+            score_lookup = {p: sc for p, sc, _ in scored_unpinned}
+            for item in scored_unpinned:
+                if len(chosen) >= len(pinned_items) + spot_take:
+                    break
+                if item[0] not in chosen_set:
+                    chosen.append(item)
+                    chosen_set.add(item[0])
+            for lp in lex_seed_paths:
+                if len(chosen) >= limit:
+                    break
+                if lp not in chosen_set:
+                    chosen.append((lp, max(0.25, score_lookup.get(lp, 0.25)), False))
+                    chosen_set.add(lp)
+            for item in scored_unpinned:
+                if len(chosen) >= limit:
+                    break
+                if item[0] not in chosen_set:
+                    chosen.append(item)
+                    chosen_set.add(item[0])
+            return chosen[:limit], "spotlight_l12_paths+rg", stage1_lat, stage1_tin, stage1_tc, n_catalog
+        return (pinned_items + scored_unpinned[:need])[:limit], "spotlight_l12", stage1_lat, stage1_tin, stage1_tc, n_catalog
+
+    if large_repo:
+        lex = lex_seed_paths or _rg_lexical_seeds(root_real, query, allowed_rels, need)
+        if len(lex) < need:
+            lex_set = set(lex)
+            lex.extend(p for p in unpinned_paths if p not in lex_set)
+        return (pinned_items + [(p, 0.5, False) for p in lex[:need]])[:limit], "lexical_fallback", stage1_lat, stage1_tin, stage1_tc, n_catalog
 
     lex = _lexical_rank_candidates(unpinned_paths, root_real, query, need)
-    return (pinned_items + [(p, 0.5, False) for p in lex])[:limit], "lexical_fallback", stage1_lat, stage1_tin, stage1_tc
+    return (pinned_items + [(p, 0.5, False) for p in lex])[:limit], "lexical_fallback", stage1_lat, stage1_tin, stage1_tc, n_catalog
 
 
 def _merge_heat_spans(
@@ -1247,8 +1420,17 @@ def _merge_heat_spans(
     return peak_all, out_spans
 
 
-def _read_repo_file_lines(p: Path) -> tuple[list[str], bool]:
-    """Safely reads a workspace text file (`O_NOFOLLOW | O_NONBLOCK`) up to `MAX_FIND_FILE_LINES`."""
+def _read_repo_file_lines(p: Path, root_real: Path | None = None) -> tuple[list[str], bool]:
+    """Safely reads a workspace text file (`O_NOFOLLOW | O_NONBLOCK` + root-jail check) up to `MAX_FIND_FILE_LINES`."""
+    if p.is_symlink():
+        return [], False
+    if root_real is not None:
+        try:
+            pr = p.resolve(strict=True)
+            if root_real not in pr.parents:
+                return [], False
+        except OSError:
+            return [], False
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = -1
     try:
@@ -1326,21 +1508,25 @@ def _score_cross_file_pack(
       into chunks of `<= MAX_CROSS_FILE_PACK_CHARS` (`=== FILE: rel ===`), and scores each chunk
       in ONE `/v1/spotlight` call (primary + cross-file deps) with graceful `/v1/fold` fallback.
     """
-    # Canonical alphabetical order ensures overlapping file sets reuse the exact Prefix-KV prefix!
-    ordered = sorted(entries, key=lambda e: str(e["rel"]))
+    # Priority-tiered chunking: pack highest-ranked Stage-1 / pinned files into Chunk 0 FIRST so
+    # top candidates NEVER get skipped under deadline pressure, then sort alphabetically *within*
+    # each chunk so overlapping file sets still hit Prefix-KV cache!
+    prioritized = sorted(entries, key=lambda e: (not bool(e.get("is_pin")), -float(e.get("s1_sc") or 0.0), str(e["rel"])))
     chunks: list[list[dict[str, Any]]] = []
     cur_chunk: list[dict[str, Any]] = []
     cur_chars = 0
-    for e in ordered:
+    for e in prioritized:
         el = e["lines"]
         echars = sum(len(x) + 1 for x in el) + len(e["rel"]) + 48
         if cur_chunk and (cur_chars + echars) > MAX_CROSS_FILE_PACK_CHARS:
+            cur_chunk.sort(key=lambda item: str(item["rel"]))
             chunks.append(cur_chunk)
             cur_chunk = []
             cur_chars = 0
         cur_chunk.append(e)
         cur_chars += echars
     if cur_chunk:
+        cur_chunk.sort(key=lambda item: str(item["rel"]))
         chunks.append(cur_chunk)
 
     ranked: list[tuple[bool, float, float, str, list[tuple[int, int, float, list[tuple[int, str]]]], bool]] = []
@@ -1353,11 +1539,10 @@ def _score_cross_file_pack(
     timed_out_n = 0
     n_passes = 0
 
-    for ch in chunks:
+    def _run_one_pack(ch_idx: int, ch: list[dict[str, Any]]):
         rem = deadline - time.monotonic()
         if rem <= 4.0:
-            timed_out_n += len(ch)
-            continue
+            return [], 0, 0, 0.0, 0, 0, [], len(ch), 0
 
         pack_lines: list[str] = []
         sections: list[tuple[dict[str, Any], int, int]] = []
@@ -1373,9 +1558,15 @@ def _score_cross_file_pack(
 
         pack_doc = "\n".join(pack_lines)
         n_pack = len(pack_lines)
-        tot_lines += sum(len(e["lines"]) for e in ch)
-        tot_chars += len(pack_doc)
-        call_timeout = min(140.0, max(3.0, rem))
+        c_lines = sum(len(e["lines"]) for e in ch)
+        c_chars = len(pack_doc)
+        c_lat = 0.0
+        c_tin = 0
+        c_tc = 0
+        c_errs: list[str] = []
+        c_passes = 0
+        call_timeout = min(90.0, max(3.0, rem))
+        ch_sess = sess_id if len(chunks) == 1 else f"{sess_id}-p{ch_idx}"
 
         ev_combined: list[float] | None = None
         srv_kept_global: set[int] = set()
@@ -1383,7 +1574,7 @@ def _score_cross_file_pack(
         is_calibrated = False
         need_fold_fallback = False
 
-        # Try single-pass multi-question `/v1/spotlight` FIRST (prefills all files ONCE into Prefix-KV!)
+        # Try single-pass multi-question `/v1/spotlight` FIRST (prefills chunk ONCE into Prefix-KV!)
         try:
             sp = call_sunbeam_spotlight(
                 base_url=str(cfg["url"]),
@@ -1394,7 +1585,7 @@ def _score_cross_file_pack(
                 },
                 effort=effort,
                 budget=budget,
-                session_id=sess_id,
+                session_id=ch_sess,
                 timeout_s=call_timeout,
                 api_key=str(cfg.get("api_key") or ""),
                 include_dependencies=True,
@@ -1407,58 +1598,55 @@ def _score_cross_file_pack(
                 if p_arr is not None:
                     used_spotlight = True
                     is_calibrated = p_cal
-                    n_passes += 1
+                    c_passes += 1
                     ev_combined = (
                         [max(p_arr[i], 0.72 * d_arr[i]) for i in range(n_pack)]
                         if d_arr is not None
                         else p_arr
                     )
                     usage = sp.get("usage") if isinstance(sp.get("usage"), dict) else {}
-                    tot_tin += int(usage.get("input_tokens") or 0)
-                    tot_tc += int(usage.get("cached_tokens") or 0)
+                    c_tin += int(usage.get("input_tokens") or 0)
+                    c_tc += int(usage.get("cached_tokens") or 0)
                     for ans_v in answers.values():
                         if isinstance(ans_v, dict):
-                            tot_lat += float(ans_v.get("latency_ms") or 0.0)
+                            c_lat += float(ans_v.get("latency_ms") or 0.0)
                 else:
                     need_fold_fallback = True
             else:
                 need_fold_fallback = True
         except Exception as exc:
-            # Fall back to `/v1/fold` ONLY when `/v1/spotlight` is unsupported (404/405);
-            # NEVER double-call on gateway timeout, URLError, auth error, or 5xx!
             if _is_spotlight_unsupported_err(exc):
                 if isinstance(exc, urllib.error.HTTPError) and exc.fp is not None:
                     exc.fp.close()
                 need_fold_fallback = True
             else:
-                errors.append(request_error(exc))
-                continue
+                c_errs.append(request_error(exc))
+                return [], c_lines, c_chars, c_lat, c_tin, c_tc, c_errs, 0, c_passes
 
         if ev_combined is None and need_fold_fallback:
             try:
                 rem2 = deadline - time.monotonic()
                 if rem2 <= 4.0:
-                    timed_out_n += len(ch)
-                    continue
+                    return [], c_lines, c_chars, c_lat, c_tin, c_tc, c_errs, len(ch), c_passes
                 res = call_sunbeam_fold(
                     base_url=str(cfg["url"]),
                     document=pack_doc,
                     query=primary_probe,
                     effort=effort,
                     budget=budget,
-                    session_id=sess_id,
-                    timeout_s=min(140.0, max(3.0, rem2)),
+                    session_id=ch_sess,
+                    timeout_s=min(90.0, max(3.0, rem2)),
                     api_key=str(cfg.get("api_key") or ""),
                     include_dependencies=True,
                 )
             except Exception as exc:
-                errors.append(request_error(exc))
-                continue
+                c_errs.append(request_error(exc))
+                return [], c_lines, c_chars, c_lat, c_tin, c_tc, c_errs, 0, c_passes
 
-            n_passes += 1
-            tot_lat += float(res.get("latency_ms") or 0.0)
-            tot_tin += int(res.get("tokens_in") or 0)
-            tot_tc += int(res.get("cached_tokens") or 0)
+            c_passes += 1
+            c_lat += float(res.get("latency_ms") or 0.0)
+            c_tin += int(res.get("tokens_in") or 0)
+            c_tc += int(res.get("cached_tokens") or 0)
             ev_map_tmp = [0.0] * n_pack
             raw_scores = res.get("scores")
             got_any = False
@@ -1490,14 +1678,14 @@ def _score_cross_file_pack(
                         ev_map_tmp[i] = 0.0
                 got_any = True
             if not got_any:
-                errors.append("missing_scores")
-                continue
+                c_errs.append("missing_scores")
+                return [], c_lines, c_chars, c_lat, c_tin, c_tc, c_errs, 0, c_passes
             ev_combined = ev_map_tmp
 
         if ev_combined is None:
-            continue
+            return [], c_lines, c_chars, c_lat, c_tin, c_tc, c_errs, 0, c_passes
 
-        # Project global cross-file scores cleanly back onto each individual file's 1-based lines!
+        c_ranked = []
         for e, b_start, b_end in sections:
             el = e["lines"]
             n_f = len(el)
@@ -1513,7 +1701,6 @@ def _score_cross_file_pack(
                             if 0 <= nb < n_f:
                                 kept_set.add(nb)
             elif used_spotlight:
-                # Uncalibrated fallback scores: select top budget fraction per file safely
                 k_top = max(4, min(20, int(round(n_f * budget))))
                 for i in sorted(ev_by_line.keys(), key=lambda idx: (-ev_by_line[idx], idx))[:k_top]:
                     kept_set.add(i)
@@ -1523,7 +1710,26 @@ def _score_cross_file_pack(
                     if gidx in srv_kept_global or ev_by_line[i] >= 0.18:
                         kept_set.add(i)
             peak, spans = _merge_heat_spans(el, ev_by_line, kept_set)
-            ranked.append((bool(e["is_pin"]), peak, float(e["s1_sc"]), str(e["rel"]), spans, bool(e["was_capped"])))
+            c_ranked.append((bool(e["is_pin"]), peak, float(e["s1_sc"]), str(e["rel"]), spans, bool(e["was_capped"])))
+        return c_ranked, c_lines, c_chars, c_lat, c_tin, c_tc, c_errs, 0, c_passes
+
+    if len(chunks) == 1:
+        results_pack = [_run_one_pack(0, chunks[0])]
+    else:
+        with ThreadPoolExecutor(max_workers=min(3, len(chunks))) as pool:
+            futs = [pool.submit(_run_one_pack, ci, ch) for ci, ch in enumerate(chunks)]
+            results_pack = [f.result() for f in futs]
+
+    for c_ranked, c_lines, c_chars, c_lat, c_tin, c_tc, c_errs, c_to, c_passes in results_pack:
+        ranked.extend(c_ranked)
+        tot_lines += c_lines
+        tot_chars += c_chars
+        tot_lat += c_lat
+        tot_tin += c_tin
+        tot_tc += c_tc
+        errors.extend(c_errs)
+        timed_out_n += c_to
+        n_passes += c_passes
 
     return ranked, tot_lines, tot_chars, tot_lat, tot_tin, tot_tc, errors, timed_out_n, n_passes
 
@@ -1533,29 +1739,31 @@ def _handle_find(args: dict[str, Any], cfg: dict[str, Any], *, tool_label: str =
     if not query:
         return "`query` is required.", True
     root_s = str(args.get("root") or "").strip()
-    default_max = 6 if tool_label == "sunbeam_find" else 10
-    cap_max = 25 if tool_label == "sunbeam_find" else 40
+    default_max = 20
+    cap_max = 50
     default_effort = str(cfg["effort"])
     try:
         root = _resolve_workspace_path(root_s, require_file=False) if root_s else _workspace_root()
         if not root.is_dir():
             return f"Directory not found: {root_s or root}", True
         max_files = _opt_int(args, "max_files", default_max, 1, cap_max) or default_max
-        top_k = _opt_int(args, "top_k", 5 if tool_label == "sunbeam_find" else 6, 1, 15) or 5
+        top_k = _opt_int(args, "top_k", 8, 1, 25) or 8
+        threshold = _opt_float(args, "threshold", DEFAULT_FIND_THRESHOLD, 0.0, 0.95)
         effort = _opt_effort(args, default_effort)
     except Exception as exc:
         return str(exc), True
 
+    root_real = root.resolve()
     glob_pat = str(args.get("glob") or "").strip()
-    all_cands = _discover_repo_files(root, glob_pat)
+    all_cands = _discover_repo_files(root_real, glob_pat)
     if not all_cands:
-        return f"No searchable text files found under {root.name} (glob={glob_pat or '*'}).", False
+        return f"No searchable text files found under {root_real.name} (glob={glob_pat or '*'}).", False
 
     t0 = time.monotonic()
     timeout_s = max(30.0, float(cfg["timeout_ms"]) / 1000.0)
     deadline = t0 + max(150.0, min(240.0, timeout_s * 5.0))
-    stage1_cands, s1_mode, s1_lat, s1_tin, s1_tc = _stage1_spotlight_rank_files(
-        all_cands, root, query, cfg, max_files, timeout_s, deadline
+    stage1_cands, s1_mode, s1_lat, s1_tin, s1_tc, n_ranked = _stage1_spotlight_rank_files(
+        all_cands, root_real, query, cfg, max_files, timeout_s, deadline
     )
     if not stage1_cands:
         return "No readable non-binary files matched.", False
@@ -1563,8 +1771,8 @@ def _handle_find(args: dict[str, Any], cfg: dict[str, Any], *, tool_label: str =
     # Stage 2: Single-Pass Cross-File Spotlight (canonical alphabetical pack → warm Prefix-KV cache!)
     loaded_entries: list[dict[str, Any]] = []
     for p, s1_sc, is_pin in stage1_cands:
-        rel = p.relative_to(root).as_posix()
-        flines, was_capped = _read_repo_file_lines(p)
+        rel = p.relative_to(root_real).as_posix()
+        flines, was_capped = _read_repo_file_lines(p, root_real=root_real)
         if flines:
             loaded_entries.append(
                 {
@@ -1578,6 +1786,7 @@ def _handle_find(args: dict[str, Any], cfg: dict[str, Any], *, tool_label: str =
     if not loaded_entries:
         return "No readable non-binary files matched.", False
 
+    lines_by_rel = {e["rel"]: len(e["lines"]) for e in loaded_entries}
     clean_q = redact_secret_text(query)[:1500]
     primary_probe = f"Find the most relevant definitions, logic, and evidence lines for:\n{clean_q}"
     deps_probe = f"Find callers, callees, imported symbols, config keys, and cross-file dependencies for:\n{clean_q}"
@@ -1605,15 +1814,64 @@ def _handle_find(args: dict[str, Any], cfg: dict[str, Any], *, tool_label: str =
         return f"{first_err} Fall back to Grep/Glob.", True
 
     ranked.sort(key=lambda x: (not x[0], -x[1], -x[2], x[3]))
-    top = ranked[:top_k]
+    # Apply OMP-style calibrated threshold cutoff τ (default 0.20), always keeping explicitly pinned files!
+    above_tau = [item for item in ranked if item[0] or item[1] >= threshold]
+    top = above_tau[:top_k]
     wall_ms = (time.monotonic() - t0) * 1000.0
     to_note = f" · {timed_out_n} skipped at deadline" if timed_out_n else ""
-    kv_note = f" · KV {s2_tc:,} tok" if s2_tc > 0 else ""
+    kv_note = f" · KV {tot_tc / 1000.0:.1f}K" if tot_tc >= 1000 else (f" · KV {tot_tc}" if tot_tc > 0 else "")
+    tok_note = f" · {tot_tin / 1000.0:.1f}K tok" if tot_tin >= 1000 else (f" · {tot_tin} tok" if tot_tin > 0 else "")
     pass_note = f"{n_passes} cross-file pass" if n_passes == 1 else f"{n_passes} cross-file passes"
+    q_preview = query.replace("\n", " ").strip()
+    if len(q_preview) > 84:
+        q_preview = q_preview[:81] + "..."
+
+    # OMP-style heat-bar summary header + tree!
+    hit_lbl = "1 hit" if len(top) == 1 else f"{len(top)} hits"
     out_lines = [
-        f"[Sunbeam Find · 2-stage ({s1_mode} {len(all_cands)} files → {len(ranked)}/{len(loaded_entries)} packed in {pass_note} → top {len(top)}{to_note}) "
-        f"· {effort} · {wall_ms:.0f}ms{kv_note}]"
+        f"🔍 Sunbeam Find: \"{q_preview}\" · {hit_lbl} · {len(loaded_entries)} files read · "
+        f"{n_ranked:,} ranked ({s1_mode} · {pass_note}{to_note}) · τ {threshold:.2f}{tok_note}{kv_note} · "
+        f"{effort} · {wall_ms / 1000.0:.1f}s"
     ]
+    if not top:
+        best_peak = ranked[0][1] if ranked else 0.0
+        out_lines.append(
+            f"⚠ No relevant passages found above τ {threshold:.2f} (strongest peak={best_peak:.2f}). "
+            f"Retry with lower `threshold` (e.g. 0.10) or narrower `glob`."
+        )
+        out = "\n".join(out_lines)
+        record_stat(
+            {
+                "ts": round(time.time(), 1),
+                "event": f"mcp_{tool_label.replace('sunbeam_', '')}",
+                "tool": tool_label,
+                "n_lines": tot_lines,
+                "n_kept": 0,
+                "compression_pct": 100.0,
+                "est_tokens_saved": max(0, (tot_chars - len(out)) // 4),
+                "effort": effort,
+                "latency_ms": round(wall_ms, 1),
+                "tokens_in": tot_tin,
+                "cached_tokens": tot_tc,
+            }
+        )
+        return out, False
+
+    for idx_t, (is_pin, peak, _s1_sc, rel, spans, was_capped) in enumerate(top):
+        is_last = idx_t == len(top) - 1
+        branch = "└─" if is_last else "├─"
+        cont = "  " if is_last else "│ "
+        gauge = _render_heat_gauge(peak)
+        n_judged = lines_by_rel.get(rel, 0)
+        part_tag = ", partial" if was_capped else ""
+        pin_tag = " · pinned" if is_pin else ""
+        out_lines.append(f"{branch} {gauge} {peak:.2f} {rel} ({n_judged} lines judged{part_tag}{pin_tag})")
+        for sp_i, (s_ln, e_ln, sp_peak, sp_lines) in enumerate(spans):
+            sp_branch = "└─" if sp_i == len(spans) - 1 else "├─"
+            first_code = next((txt.strip() for _, txt in sp_lines if txt.strip()), "")[:96]
+            out_lines.append(f"{cont}   {sp_branch} :{s_ln}-{e_ln} {sp_peak:.2f} {first_code}")
+
+    # Inline numbered code excerpts for immediate Claude consumption (zero extra Read calls needed!)
     kept_total = 0
     for rank_i, (is_pin, peak, _s1_sc, rel, spans, was_capped) in enumerate(top, 1):
         pin_tag = " · pinned" if is_pin else ""

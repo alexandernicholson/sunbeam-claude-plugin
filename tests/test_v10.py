@@ -430,6 +430,61 @@ class TestV10Features(unittest.TestCase):
         finally:
             sunbeam_shake.CLAUDE_PROJECTS_DIR = orig_proj
 
+    def test_v11_monorepo_50k_find_heat_bars_tau_cutoff_and_parallel_stage1(self):
+        # 1. Exact OMP 6-segment Unicode heat-bar gauge
+        self.assertEqual(sunbeam_mcp._render_heat_gauge(0.97), "━━━━━━")
+        self.assertEqual(sunbeam_mcp._render_heat_gauge(0.89), "━━━━━─")
+        self.assertEqual(sunbeam_mcp._render_heat_gauge(0.70), "━━━━──")
+        self.assertEqual(sunbeam_mcp._render_heat_gauge(0.34), "━━────")
+        self.assertEqual(sunbeam_mcp._render_heat_gauge(0.00), "──────")
+        self.assertEqual(sunbeam_mcp.MAX_REPO_DISCOVERY, 50_000)
+        self.assertEqual(sunbeam_mcp.MAX_CROSS_FILE_PACK_CHARS, 72_000)
+
+        # 2. Large monorepo (> 1,200 files -> parallel 2,500-path Stage-1 Spotlight + rg union)
+        ws = self.base / "monorepo"
+        ws.mkdir()
+        # Create 2,600 files so old MAX_REPO_DISCOVERY=2000 would have missed file #2,599!
+        for d_i in range(26):
+            sub = ws / f"pkg_{d_i:02d}"
+            sub.mkdir()
+            for f_i in range(100):
+                (sub / f"mod_{f_i:02d}.py").write_text(f"def stub_{d_i}_{f_i}():\n    return {f_i}\n", encoding="utf-8")
+        # Place target file in the very last directory (`pkg_25/z_verify_jwt_target.py`, past index 2,500!)
+        target = ws / "pkg_25" / "z_verify_jwt_target.py"
+        target.write_text(
+            "def unrelated():\n    return 0\n\n"
+            "def verify_jwt_webhook(api_key):\n    return not api_key.disabled\n",
+            encoding="utf-8",
+        )
+
+        with _MockV10Server() as srv:
+            os.environ["SUNBEAM_URL"] = srv.url
+            os.environ["SUNBEAM_WORKSPACE_ROOT"] = str(ws)
+            cfg, _ = sunbeam_config.load_effective_config()
+
+            txt, is_err = sunbeam_mcp._handle_find(
+                {"query": "Where is verify_jwt_webhook implemented?", "max_files": 20, "top_k": 5},
+                cfg,
+            )
+            self.assertFalse(is_err)
+            self.assertIn("🔍 Sunbeam Find:", txt)
+            self.assertIn("2,601 ranked", txt)
+            self.assertIn("τ 0.20", txt)
+            self.assertIn("━━━━━━ 0.94 pkg_25/z_verify_jwt_target.py", txt)
+            self.assertIn("lines judged", txt)
+            self.assertIn("verify_jwt_webhook", txt)
+            # Noise files (0.02 < τ 0.20) MUST be filtered out!
+            self.assertNotIn("pkg_00/mod_00.py", txt)
+
+            # 3. Query with zero hits above τ=0.20 returns clean OMP-style 0-hits notice
+            txt_zero, is_err_zero = sunbeam_mcp._handle_find(
+                {"query": "xyzzynonexistentfeature999", "root": str(ws / "pkg_00"), "max_files": 5, "top_k": 5, "threshold": 0.20},
+                cfg,
+            )
+            self.assertFalse(is_err_zero)
+            self.assertIn("0 hits", txt_zero)
+            self.assertIn("No relevant passages found above τ 0.20", txt_zero)
+
 
 if __name__ == "__main__":
     unittest.main()

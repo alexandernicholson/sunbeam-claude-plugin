@@ -12,7 +12,7 @@
       "name": "sunbeam",
       "source": "./",
       "description": "Unshackled model-first attention-trained context folding for Claude Code: probability-driven live PostToolUse folding, single-pass cross-file spotlight (find & diff), infinite lossless working memory (sunbeam_recall), SubagentStart handoff, region-level Dual-Probe instant compact + instant reload, 8 MCP tools, and sunbeam-scout.",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "license": "Apache-2.0",
       "keywords": [
         "sunbeam",
